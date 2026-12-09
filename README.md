@@ -2,7 +2,7 @@
 
 Fast, lightweight and easy to use Minecraft launcher. Available for Linux and Windows.
 
-This is a rewrite in Rust of the original launcher (that was written in PureBasic), with bug fixes, improvements and new features.
+This is a rewrite in Rust of [the original launcher](https://github.com/Kron4ek/minecraft-vortex-launcher) (that was written in PureBasic), with bug fixes, improvements and new features.
 
 ## Download
 
