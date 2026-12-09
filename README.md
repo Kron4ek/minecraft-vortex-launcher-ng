@@ -1,6 +1,6 @@
 ## Vortex Minecraft Launcher NG
 
-Fast, lightweight and easy to use Minecraft launcher. Currently only available for Linux.
+Fast, lightweight and easy to use Minecraft launcher. Available for Linux and Windows.
 
 NG version is a Rust rewrite of the original version, with bug fixes, improvements and new features.
 

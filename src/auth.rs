@@ -883,13 +883,7 @@ pub fn perform_login(
         // launchers do); failure is harmless.
         {
             let url = dc.verification_uri.clone();
-            std::thread::spawn(move || {
-                let _ = std::process::Command::new("xdg-open")
-                    .arg(url)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
-            });
+            std::thread::spawn(move || crate::utils::open_url(&url));
         }
 
         set(Phase::Polling {

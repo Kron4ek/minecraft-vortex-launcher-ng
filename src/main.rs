@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub const LAUNCHER_VERSION: &str = "1.0";
+pub const LAUNCHER_VERSION: &str = "1.1";
 pub const LAUNCHER_DEVELOPER: &str = "Kron4ek";
 
 const VERSION_MANIFEST_URL: &str =
@@ -31,6 +31,19 @@ const DOWNLOAD_THREADS: usize = 20;
 // these if a nested window ever grows taller/wider than the main window can be.
 const MIN_WINDOW_WIDTH: f32 = 360.0;
 const MIN_WINDOW_HEIGHT: f32 = 320.0;
+
+/// Fixed width of the Settings window.
+///
+/// The window is not resizable, so its width comes from its content's desired
+/// width, and inside an `egui::Window` `ui.available_width()` IS that width —
+/// sizing widgets from it feeds the result back into the window and makes
+/// everything grow every frame (past the main window). Widget widths are
+/// therefore clamped to this constant instead.
+const SETTINGS_WIDTH: f32 = 300.0;
+
+/// Width of the "Browse" button next to the Java path field (must be fixed, see
+/// `SETTINGS_WIDTH`).
+const BROWSE_BUTTON_WIDTH: f32 = 70.0;
 
 /// Directory the launcher resolves all relative paths against: the directory
 /// containing the executable (mirrors the original's SetCurrentDirectory()).
@@ -184,7 +197,10 @@ impl VLauncher {
             "LaunchArguments",
             "-Xss1M -XX:+UnlockExperimentalVMOptions -XX:+UseG1GC -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 -XX:MaxGCPauseMillis=50 -XX:G1HeapRegionSize=32M",
         );
-        self.java_path = self.config.get_string("JavaPath", "/usr/bin/java");
+        // On Windows this defaults to `java.exe`, which is resolved through
+        // PATH; elsewhere it defaults to the usual FHS location.
+        self.java_path =
+            self.config.get_string("JavaPath", utils::default_java_binary());
         self.ram_amount = self.config.get_string("Ram", "4000");
         self.download_missing_libs = self.config.get_int("DownloadMissingLibs", 1) != 0;
         self.save_launch_string = self.config.get_int("SaveLaunchString", 0) != 0;
@@ -944,13 +960,7 @@ impl VLauncher {
             ctx.copy_text(code);
         }
         if let Some(url) = open_url {
-            std::thread::spawn(move || {
-                let _ = std::process::Command::new("xdg-open")
-                    .arg(url)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
-            });
+            std::thread::spawn(move || utils::open_url(&url));
         }
 
         if cancel_clicked {
@@ -967,28 +977,50 @@ impl VLauncher {
     fn render_settings(&mut self, ctx: &egui::Context) {
         let mut open = self.show_settings;
         let mut save_clicked = false;
+        let mut browse_java = false;
         egui::Window::new("Vortex Launcher Settings")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
+            .default_width(SETTINGS_WIDTH)
+            .max_width(SETTINGS_WIDTH)
             .show(ctx, |ui| {
+                // Clamped to SETTINGS_WIDTH so the content can never ask for
+                // more than the window allows (see the SETTINGS_WIDTH doc).
+                let field_width = ui.available_width().min(SETTINGS_WIDTH);
+                let item_gap = ui.spacing().item_spacing.x;
+                let java_field_width = (field_width - BROWSE_BUTTON_WIDTH - item_gap).max(120.0);
+
                 ui.add(egui::Label::new("Launch parameters:"));
                 ui.add_enabled(
                     self.use_custom_params,
-                    egui::TextEdit::singleline(&mut self.launch_args).desired_width(f32::INFINITY),
+                    egui::TextEdit::singleline(&mut self.launch_args).desired_width(field_width),
                 );
                 ui.add_space(4.0);
 
                 ui.add(egui::Label::new("Path to Java binary:"));
-                ui.add_enabled(
-                    self.use_custom_java,
-                    egui::TextEdit::singleline(&mut self.java_path).desired_width(f32::INFINITY),
-                );
+                // Row: text field + "Browse" button opening a native file picker.
+                ui.horizontal(|ui| {
+                    ui.add_enabled(
+                        self.use_custom_java,
+                        egui::TextEdit::singleline(&mut self.java_path)
+                            .desired_width(java_field_width),
+                    );
+                    if ui
+                        .add_sized(
+                            [BROWSE_BUTTON_WIDTH, ui.spacing().interact_size.y],
+                            egui::Button::new("Browse"),
+                        )
+                        .clicked()
+                    {
+                        browse_java = true;
+                    }
+                });
                 ui.add_space(4.0);
 
                 ui.add(egui::Label::new("RAM (MB):"));
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.ram_amount).desired_width(f32::INFINITY),
+                    egui::TextEdit::singleline(&mut self.ram_amount).desired_width(field_width),
                 );
                 ui.add_space(4.0);
 
@@ -1004,6 +1036,20 @@ impl VLauncher {
                     save_clicked = true;
                 }
             });
+        // Native file picker for the Java binary. The OS dialog runs on this
+        // thread and is modal, so the UI simply pauses until it is dismissed.
+        if browse_java {
+            let mut dialog = rfd::FileDialog::new().set_title("Select the Java binary");
+            if cfg!(windows) {
+                dialog = dialog.add_filter("Java executable", &["exe"]);
+            }
+            if let Some(path) = dialog.pick_file() {
+                self.java_path = path.display().to_string();
+                // Picking a binary implies the user wants to use it.
+                self.use_custom_java = true;
+            }
+        }
+
         // Same overwrite bug as the progress window: a programmatic close
         // inside the closure was clobbered by `self.show_settings = open`.
         self.show_settings = open && !save_clicked;
@@ -1122,9 +1168,22 @@ impl VLauncher {
 // ---------------------------------------------------------------------------
 
 /// Quote a single argument for the saved launch string so that arguments
-/// containing spaces or shell metacharacters survive re-parsing. Arguments
-/// made only of "safe" characters are left unquoted for readability.
+/// containing spaces survive re-parsing by the platform's shell.
+///
+/// The escaping rules differ between platforms, so this dispatches to
+/// [`quote_posix`] (sh/bash) or [`quote_windows`] (cmd.exe / PowerShell).
 fn shell_quote_arg(arg: &str) -> String {
+    if cfg!(windows) {
+        quote_windows(arg)
+    } else {
+        quote_posix(arg)
+    }
+}
+
+/// POSIX shell quoting: wrap in double quotes and escape the characters a shell
+/// interprets inside them.
+fn quote_posix(arg: &str) -> String {
+    // Arguments made only of "safe" characters need no quoting at all.
     let safe = !arg.is_empty()
         && arg
             .chars()
@@ -1132,8 +1191,7 @@ fn shell_quote_arg(arg: &str) -> String {
     if safe {
         return arg.to_string();
     }
-    // Wrap in double quotes and escape the characters a shell interprets
-    // inside double quotes.
+
     let mut out = String::with_capacity(arg.len() + 2);
     out.push('"');
     for c in arg.chars() {
@@ -1141,6 +1199,59 @@ fn shell_quote_arg(arg: &str) -> String {
             out.push('\\');
         }
         out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+/// Windows quoting (cmd.exe + the CommandLineToArgvW rules used by the CRT and
+/// by Java).
+///
+/// Backslashes are NOT escape characters on Windows, so paths such as
+/// `C:\Users\me\game` must be written verbatim — escaping them (as a POSIX
+/// shell needs) turns every separator into `\\` and breaks the command. A `"`
+/// is escaped as `\"`, and a run of backslashes immediately before a quote (or
+/// before the closing quote) is doubled so it cannot escape that quote.
+fn quote_windows(arg: &str) -> String {
+    // Only quote when the argument would otherwise be split or swallowed.
+    let needs_quote = arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '%' || c == '^' || c == '&');
+    if !needs_quote {
+        return arg.to_string();
+    }
+
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                // A run of N backslashes followed by a quote parses as N
+                // backslashes plus a *delimiter*, so to keep the quote as
+                // literal content the run must be written with 2N+1
+                // backslashes (2N+1 + quote => N backslashes + a literal
+                // quote).
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    // A trailing backslash run would escape the closing quote: double it too.
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
     }
     out.push('"');
     out
@@ -1421,17 +1532,120 @@ fn main() -> eframe::Result {
 }
 #[cfg(test)]
 mod tests {
-    use super::shell_quote_arg;
+    use super::{quote_posix, quote_windows, shell_quote_arg};
 
     #[test]
     fn test_shell_quote_arg() {
-        assert_eq!(shell_quote_arg("-Xmx2500M"), "-Xmx2500M");
-        assert_eq!(shell_quote_arg("-Dfoo=bar baz"), "\"-Dfoo=bar baz\"");
-        assert_eq!(shell_quote_arg("--tweakClass a.b.C"), "\"--tweakClass a.b.C\"");
-        assert_eq!(shell_quote_arg("a\"b"), "\"a\\\"b\"");
-        assert_eq!(shell_quote_arg(""), "\"\"");
-        // Quoted args re-parse to the original under a POSIX shell.
-        let q = shell_quote_arg("-Dmc=hello world");
-        assert_eq!(q, "\"-Dmc=hello world\"");
+        if cfg!(windows) {
+            assert_eq!(shell_quote_arg("-Xmx2500M"), "-Xmx2500M");
+            assert_eq!(shell_quote_arg("-Dfoo=bar baz"), "\"-Dfoo=bar baz\"");
+        } else {
+            assert_eq!(shell_quote_arg("-Xmx2500M"), "-Xmx2500M");
+            assert_eq!(shell_quote_arg("-Dfoo=bar baz"), "\"-Dfoo=bar baz\"");
+            assert_eq!(shell_quote_arg("a\"b"), "\"a\\\"b\"");
+            assert_eq!(shell_quote_arg(""), "\"\"");
+            // Quoted args re-parse to the original under a POSIX shell.
+            assert_eq!(shell_quote_arg("-Dmc=hello world"), "\"-Dmc=hello world\"");
+        }
+    }
+
+    #[test]
+    fn test_quote_posix() {
+        assert_eq!(quote_posix("-Xmx2500M"), "-Xmx2500M");
+        assert_eq!(quote_posix("-Dfoo=bar baz"), "\"-Dfoo=bar baz\"");
+        assert_eq!(quote_posix("--tweakClass a.b.C"), "\"--tweakClass a.b.C\"");
+        assert_eq!(quote_posix("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote_posix(""), "\"\"");
+        // Backslashes and `$` are escape characters inside POSIX double quotes.
+        assert_eq!(quote_posix("a\\b"), "\"a\\\\b\"");
+        assert_eq!(quote_posix("a $b"), "\"a \\$b\"");
+    }
+
+    #[test]
+    fn test_quote_windows_paths_keep_single_backslashes() {
+        // The regression: Windows paths must not get their separators doubled.
+        assert_eq!(
+            quote_windows(r#"-Djava.library.path=C:\Users\me\natives"#),
+            r#"-Djava.library.path=C:\Users\me\natives"#
+        );
+        // Contains a space, so it IS quoted - but the backslashes stay single.
+        assert_eq!(
+            quote_windows(r#"-cp C:\Users\me\dust\versions\1.20\1.20.jar"#),
+            r#""-cp C:\Users\me\dust\versions\1.20\1.20.jar""#
+        );
+        assert_eq!(
+            quote_windows(r#"C:\Program Files\Java\jdk-21\bin\java.exe"#),
+            r#""C:\Program Files\Java\jdk-21\bin\java.exe""#
+        );
+        // Embedded quote: the backslash run before it is doubled, quote escaped.
+        assert_eq!(quote_windows("a\\\"b"), r#""a\\\"b""#);
+        // Backslashes not followed by a quote are verbatim (no doubling).
+        assert_eq!(quote_windows("C:\\dir\\ x"), r#""C:\dir\ x""#);
+        // A backslash run right before the closing quote is doubled, so the
+        // parser does not treat it as escaping the quote.
+        assert_eq!(quote_windows("a b\\"), r##""a b\\""##);
+        assert_eq!(quote_windows(""), "\"\"");
+        assert_eq!(quote_windows("-Xmx2500M"), "-Xmx2500M");
+    }
+
+    /// Applies the documented CommandLineToArgvW backslash rules to the inside
+    /// of a quoted argument, so quoting can be round-tripped in tests.
+    fn unquote_windows(quoted: &str) -> String {
+        assert!(
+            quoted.len() >= 2 && quoted.starts_with('"') && quoted.ends_with('"'),
+            "not quoted: {quoted:?}"
+        );
+        let inner = &quoted[1..quoted.len() - 1];
+        let mut out = String::new();
+        let mut backslashes = 0usize;
+        for c in inner.chars() {
+            match c {
+                // Inside a quoted region backslashes are literal unless they
+                // precede a quote.
+                '\\' => backslashes += 1,
+                '"' => {
+                    for _ in 0..backslashes / 2 {
+                        out.push('\\');
+                    }
+                    if backslashes % 2 == 1 {
+                        out.push('"');
+                    }
+                    backslashes = 0;
+                }
+                _ => {
+                    for _ in 0..backslashes {
+                        out.push('\\');
+                    }
+                    backslashes = 0;
+                    out.push(c);
+                }
+            }
+        }
+        // A trailing run before the closing quote: 2N backslashes parse as N.
+        for _ in 0..backslashes / 2 {
+            out.push('\\');
+        }
+        out
+    }
+
+    #[test]
+    fn test_quote_windows_round_trip() {
+        for arg in [
+            r#"C:\Users\me\Desktop\dust"#,
+            r#"C:\Program Files\Java\bin\java.exe"#,
+            r#"-Dfoo=bar baz"#,
+            r#"a\"b"#,
+            r#"a b\"#,
+            r#"C:\dir\\ "#,
+        ] {
+            let quoted = quote_windows(arg);
+            let round_tripped = if quoted.len() >= 2 && quoted.starts_with('"') && quoted.ends_with('"')
+            {
+                unquote_windows(&quoted)
+            } else {
+                quoted.clone()
+            };
+            assert_eq!(round_tripped, arg, "round-trip failed for {arg:?}");
+        }
     }
 }

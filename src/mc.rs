@@ -31,10 +31,11 @@ pub struct DownloadEntry {
 }
 
 // ---------------------------------------------------------------------------
-// Rule evaluation (Linux target)
+// Rule evaluation (current platform)
 // ---------------------------------------------------------------------------
 
-/// Evaluate a Minecraft `rules` array for the current platform (Linux).
+/// Evaluate a Minecraft `rules` array for the platform we are running on
+/// (`linux`, `windows` or `osx` — see `crate::utils::current_os_name`).
 ///
 /// Semantics: an empty/absent rule list means "always allowed". Otherwise the
 /// LAST rule that matches the current OS decides the outcome (last-match-wins),
@@ -52,23 +53,40 @@ pub fn rules_allow(rules: Option<&Value>) -> bool {
 
     let mut result = false;
     for rule in arr {
-        if rule_matches_linux(rule) {
+        if rule_matches_os(rule) {
             result = rule.get("action").and_then(|a| a.as_str()) == Some("allow");
         }
     }
     result
 }
 
-/// Does a single rule match the current platform (Linux, x86_64)?
-fn rule_matches_linux(rule: &Value) -> bool {
+/// Does a single rule match the current platform (`windows` on Windows,
+/// `linux` on Linux, `osx` on macOS)?
+///
+/// All three `os` constraints are evaluated: `name`, `arch` and `versionRange`.
+/// Ignoring `versionRange` in particular made Mojang's mutually exclusive GC
+/// rules match at the same time — e.g. `26.4` allows `-XX:+UseZGC` on Windows
+/// builds >= 10.0.17134 and `-XX:+UseG1GC` on builds < 10.0.17134, and without
+/// the version check both were selected, which makes the JVM fail to start with
+/// "Multiple garbage collectors selected".
+fn rule_matches_os(rule: &Value) -> bool {
     // OS constraint.
     if let Some(os) = rule.get("os") {
         if let Some(name) = os.get("name").and_then(|n| n.as_str()) {
-            if name != "linux" {
+            if name != utils::current_os_name() {
                 return false;
             }
         }
-        // (arch / versionRange checks are intentionally lenient here.)
+        if let Some(arch) = os.get("arch").and_then(|a| a.as_str()) {
+            if !utils::arch_matches(arch) {
+                return false;
+            }
+        }
+        if let Some(range) = os.get("versionRange") {
+            if !utils::version_range_allows(range) {
+                return false;
+            }
+        }
     }
     // Feature constraint: this offline launcher provides no optional features
     // (demo, custom resolution, quick play), so any feature-gated rule is a
@@ -358,7 +376,8 @@ fn lib_repo_path(ln: &LibName) -> String {
 /// Returns:
 ///  * `classpath` — colon-separated absolute jar paths for the JVM `-cp`.
 ///  * `downloads` — entries to fetch (only when `prepare_for_download`).
-///  * extracts natives-linux jars into `versions/<version>/natives`.
+///  * extracts the platform's natives jar (`natives-windows` / `natives-linux`
+///    / `natives-osx`) into `versions/<version>/natives`.
 pub fn process_libraries(
     version_json: &Value,
     working_dir: &Path,
@@ -396,22 +415,23 @@ pub fn process_libraries(
         // classifier when the name carries one, e.g. `:natives-linux`).
         let base_repo = lib_repo_path(&ln);
         let has_old_natives_member = lib.get("natives").is_some();
-        let is_natives_classifier = ln.classifier == "natives-linux";
+        let platform_natives = utils::natives_classifier();
+        let is_natives_classifier = ln.classifier == platform_natives;
 
         // ---- Legacy natives-member library --------------------------------
         // The artifact is the base jar (goes on the classpath) while the
         // `classifiers` hold the per-OS native jars. Fetch both, extract the
-        // linux natives, and keep the base jar on the classpath.
+        // natives for the current OS, and keep the base jar on the classpath.
         if has_old_natives_member && !is_natives_classifier {
-            let linux_classifier = lib
+            let os_natives = lib
                 .get("natives")
-                .and_then(|n| n.get("linux"))
+                .and_then(|n| n.get(utils::current_os_name()))
                 .and_then(|c| c.as_str())
-                .unwrap_or("natives-linux");
+                .unwrap_or(platform_natives.as_str());
             let base_abs = working_dir
                 .join("libraries")
                 .join(format!("{}.jar", base_repo));
-            let nat_repo = format!("{}-{}", base_repo, linux_classifier);
+            let nat_repo = format!("{}-{}", base_repo, os_natives);
             let nat_abs = working_dir
                 .join("libraries")
                 .join(format!("{}.jar", nat_repo));
@@ -440,7 +460,11 @@ pub fn process_libraries(
             }
 
             extract_natives_jar(&nat_abs, &natives_dir);
-            classpath.push_str(&format!("{}:", base_abs.display()));
+            classpath.push_str(&format!(
+                "{}{}",
+                base_abs.display(),
+                utils::classpath_separator()
+            ));
             continue;
         }
 
@@ -462,15 +486,24 @@ pub fn process_libraries(
         }
 
         if is_natives_classifier {
-            // Extract the natives-linux jar and also keep it on the classpath
-            // (LWJGL 3 can load natives from the classpath as a fallback).
+            // Extract the platform's natives jar and also keep it on the
+            // classpath (LWJGL 3 can load natives from the classpath as a
+            // fallback).
             extract_natives_jar(&local_abs, &natives_dir);
-            classpath.push_str(&format!("{}:", local_abs.display()));
+            classpath.push_str(&format!(
+                "{}{}",
+                local_abs.display(),
+                utils::classpath_separator()
+            ));
             continue;
         }
 
         // Regular library -> classpath.
-        classpath.push_str(&format!("{}:", local_abs.display()));
+        classpath.push_str(&format!(
+            "{}{}",
+            local_abs.display(),
+            utils::classpath_separator()
+        ));
     }
 
     (classpath, downloads)
@@ -497,7 +530,7 @@ fn library_download_info(lib: &Value, ln: &LibName, repo_path: &str) -> (String,
         // Natives classifier.
         if !ln.classifier.is_empty() {
             if let Some(classifiers) = downloads.get("classifiers") {
-                if let Some(nat) = classifiers.get("natives-linux") {
+                if let Some(nat) = classifiers.get(utils::natives_classifier()) {
                     let (url, size, hash) = download_obj_info(nat);
                     if !url.is_empty() {
                         return (url, size, hash);
@@ -520,7 +553,7 @@ fn library_download_info(lib: &Value, ln: &LibName, repo_path: &str) -> (String,
 /// `downloads.classifiers`.
 fn classifier_download_url(lib: &Value, nat_repo: &str) -> (String, i64, String) {
     if let Some(classifiers) = lib.get("downloads").and_then(|d| d.get("classifiers")) {
-        if let Some(nat) = classifiers.get("natives-linux") {
+        if let Some(nat) = classifiers.get(utils::natives_classifier()) {
             let (url, size, hash) = download_obj_info(nat);
             if !url.is_empty() {
                 return (url, size, hash);
@@ -640,6 +673,34 @@ pub struct LaunchParams {
 /// Returns `Ok(args)` where `args[0..]` are the JVM arguments (the java binary
 /// itself is `LaunchParams::java_binary`). On failure an `Err(message)` suitable
 /// for an error dialog is returned.
+/// JVM flags that select a garbage collector. Only one of them may be passed
+/// to the JVM, otherwise it aborts with "Multiple garbage collectors selected".
+const GC_FLAGS: &[&str] = &[
+    "-XX:+UseG1GC",
+    "-XX:+UseParallelGC",
+    "-XX:+UseSerialGC",
+    "-XX:+UseZGC",
+    "-XX:+UseShenandoahGC",
+    "-XX:+UseEpsilonGC",
+];
+
+/// Keep only the LAST garbage-collector selection in `args`, dropping any
+/// earlier ones. Version JSON rules are meant to select exactly one GC per OS,
+/// but a rule that cannot be evaluated may let two through.
+fn keep_last_gc_selector(args: &mut Vec<String>) {
+    let last = match args.iter().rposition(|a| GC_FLAGS.contains(&a.as_str())) {
+        Some(i) => i,
+        None => return,
+    };
+    let mut idx = 0usize;
+    args.retain(|a| {
+        let is_gc = GC_FLAGS.contains(&a.as_str());
+        let keep = !is_gc || idx == last;
+        idx += 1;
+        keep
+    });
+}
+
 pub fn build_launch_args(
     params: &LaunchParams,
     download_missing_libs: bool,
@@ -786,6 +847,13 @@ pub fn build_launch_args(
         }
         jvm_args.extend(flatten_arguments(args_obj.get("jvm")));
         game_args.extend(flatten_arguments(args_obj.get("game")));
+
+        // Safety net on top of `rules` evaluation: keep only ONE garbage
+        // collector selection coming from the version JSON. A rule whose OS
+        // version cannot be determined (or a version JSON that selects two GCs
+        // unconditionally) would otherwise make the JVM refuse to start with
+        // "Multiple garbage collectors selected".
+        keep_last_gc_selector(&mut jvm_args);
     } else {
         // Legacy format (or a version carrying neither field): parse the
         // space-separated `minecraftArguments` string when present.
@@ -840,6 +908,12 @@ pub fn build_launch_args(
     // `default-user-jvm` / `jvm` arrays already provide JVM tuning; nothing
     // extra is added here so no GC is selected twice.
 
+    // An explicit user choice of GC beats whatever the version JSON selected.
+    let user_picked_gc = custom_args.iter().any(|a| GC_FLAGS.contains(&a.as_str()));
+    if user_picked_gc {
+        jvm_args.retain(|a| !GC_FLAGS.contains(&a.as_str()));
+    }
+
     // --- build final argument list -----------------------------------------
     let mut args: Vec<String> = Vec::new();
     args.extend(custom_args);
@@ -875,7 +949,7 @@ pub fn build_launch_args(
             .replace("${game_assets}", "resources")
             .replace("${classpath}", &classpath)
             .replace("${library_directory}", "libraries")
-            .replace("${classpath_separator}", ":")
+            .replace("${classpath_separator}", utils::classpath_separator())
             .replace("${natives_directory}", &natives_path.display().to_string())
             .replace("${launcher_name}", "vortex")
             .replace("${launcher_version}", crate::LAUNCHER_VERSION)
@@ -1031,5 +1105,82 @@ mod tests {
         assert!(merged.get("id").is_some());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_keep_last_gc_selector() {
+        let mut args = vec![
+            "-XX:+UseZGC".to_string(),
+            "-XX:+UseG1GC".to_string(),
+            "-Xss1M".to_string(),
+        ];
+        keep_last_gc_selector(&mut args);
+        assert_eq!(args, vec!["-XX:+UseG1GC".to_string(), "-Xss1M".to_string()]);
+
+        // No GC flag at all: untouched.
+        let mut args = vec!["-Xmx4G".to_string(), "-Xss1M".to_string()];
+        keep_last_gc_selector(&mut args);
+        assert_eq!(args, vec!["-Xmx4G".to_string(), "-Xss1M".to_string()]);
+
+        // A single GC flag: untouched.
+        let mut args = vec!["-XX:+UseZGC".to_string(), "-XX:MaxGCPauseMillis=50".to_string()];
+        keep_last_gc_selector(&mut args);
+        assert_eq!(args, vec!["-XX:+UseZGC".to_string(), "-XX:MaxGCPauseMillis=50".to_string()]);
+    }
+
+    /// Reproduces the `default-user-jvm` GC rules of version 26.4: ZGC is
+    /// allowed on macOS/Linux and on Windows builds >= 10.0.17134, G1 on
+    /// Windows builds < 10.0.17134. Exactly one GC may be selected.
+    #[test]
+    fn test_26_4_gc_rules_select_at_most_one_gc() {
+        let zgc_rule = json!({
+            "rules": [
+                {"action": "allow", "os": {"name": "osx"}},
+                {"action": "allow", "os": {"name": "linux"}},
+                {"action": "allow", "os": {"name": "windows", "versionRange": {"min": "10.0.17134"}}}
+            ],
+            "value": ["-XX:+UseZGC"]
+        });
+        let g1_rule = json!({
+            "rules": [
+                {"action": "allow", "os": {"name": "windows", "versionRange": {"max": "10.0.17134"}}}
+            ],
+            "value": [
+                "-XX:+UnlockExperimentalVMOptions",
+                "-XX:+UseG1GC",
+                "-XX:G1NewSizePercent=20"
+            ]
+        });
+
+        let mut selected: Vec<String> = Vec::new();
+        for rule in [&zgc_rule, &g1_rule] {
+            if crate::mc::rules_allow(Some(&rule["rules"])) {
+                if let Some(values) = rule["value"].as_array() {
+                    for v in values {
+                        selected.push(v.as_str().unwrap().to_string());
+                    }
+                }
+            }
+        }
+        keep_last_gc_selector(&mut selected);
+
+        let gcs: Vec<&String> = selected.iter().filter(|a| GC_FLAGS.contains(&a.as_str())).collect();
+        assert!(gcs.len() <= 1, "more than one GC selected: {selected:?}");
+
+        // On Linux the ZGC branch is the only one that matches.
+        if crate::utils::current_os_name() == "linux" {
+            assert!(selected.contains(&"-XX:+UseZGC".to_string()));
+            assert!(!selected.contains(&"-XX:+UseG1GC".to_string()));
+        }
+    }
+
+    #[test]
+    fn test_arch_only_rule_does_not_match_other_arch() {
+        // 26.4 carries an `arch: x86` jvm rule (32-bit only): it must not be
+        // applied on a 64-bit host.
+        let rule = json!({"action": "allow", "os": {"arch": "x86"}});
+        let matches = rules_allow(Some(&Value::Array(vec![rule.clone()])));
+        let expected = std::env::consts::ARCH == "x86";
+        assert_eq!(matches, expected);
     }
 }
