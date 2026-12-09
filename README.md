@@ -4,6 +4,10 @@ Fast, lightweight and easy to use Minecraft launcher. Currently only available f
 
 NG version is a Rust rewrite of the original version, with bug fixes, improvements and new features.
 
+## Download
+
+Check the [**Releases**](https://github.com/Kron4ek/minecraft-vortex-launcher-ng/releases) page to download the latest launcher version.
+
 ## New features
 
 - **Microsoft account login** — you can now sign in to your Microsoft account to play on servers that require authentication. The game must be purchased, of course.
@@ -22,9 +26,26 @@ NG version is a Rust rewrite of the original version, with bug fixes, improvemen
 * Doesn't require Java to work (the launcher itself, not the game)
 * Can work fully offline
 
-## Download
+## CLI
 
-Check the [**Releases**](https://github.com/Kron4ek/minecraft-vortex-launcher-ng/releases) page to download the latest launcher version.
+```
+$ ./vlauncher --help
+Vortex Minecraft Launcher NG v1.0
+Usage: vlauncher [OPTIONS]
+Options:
+--version <id>       Run the specified installed version (launches the game)
+--versions           Show all downloaded versions
+--username <name>    Set the player name (overwritten by the Microsoft account
+name when logged in)
+--ram <MB>           Set the amount of RAM in megabytes
+--download-list      Show versions available for download (releases only)
+--download-list-all  Show all versions available for download
+--download <id>      Download the specified version, printing progress
+--redownload         With --download: force re-downloading all files
+--help, -h           Show this help and exit
+With no options the launcher opens its graphical window.
+```
+
 
 ## Java requirements for the game
 
