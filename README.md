@@ -2,7 +2,7 @@
 
 Fast, lightweight and easy to use Minecraft launcher. Available for Linux and Windows.
 
-NG version is a Rust rewrite of the original version, with bug fixes, improvements and new features.
+This is a rewrite in Rust of the original launcher (that was written in PureBasic), with bug fixes, improvements and new features.
 
 ## Download
 
