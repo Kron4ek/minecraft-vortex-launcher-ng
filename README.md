@@ -26,6 +26,21 @@ NG version is a Rust rewrite of the original version, with bug fixes, improvemen
 
 Check the [**Releases**](https://github.com/Kron4ek/minecraft-vortex-launcher-ng/releases) page to download the latest launcher version.
 
+## Java requirements for the game
+
+Note that different Minecraft versions require different minimum Java versions. Use can use:
+
+* Java 8 for Minecraft 1.16.5 or older
+* Java 17 for Minecraft 1.17 - 1.20.4
+* Java 21 for Minecraft 1.20.5 - 1.21.11
+* Java 25 for Minecraft 26.1 or newer
+
+## Screenshots
+
+<img width="382" height="383" alt="screenshot1" src="https://github.com/user-attachments/assets/0f17c978-1b41-4404-8777-cae36f5fb47c" />
+<img width="382" height="383" alt="screenshot3" src="https://github.com/user-attachments/assets/ef387894-53ad-49e0-8402-d3bc28973da8" />
+<img width="382" height="383" alt="screenshot2" src="https://github.com/user-attachments/assets/1650f326-e1ca-4975-8b4c-aea2a6803398" />
+
 ## Building
 
 ### Prerequisites
