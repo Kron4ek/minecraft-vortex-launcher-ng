@@ -2,7 +2,7 @@
 
 Fast, lightweight and easy to use Minecraft launcher. Currently only available for Linux.
 
-NG version is a Rust rewrite of the original version (https://github.com/Kron4ek/minecraft-vortex-launcher) written in PureBasic, with bug fixes, improvements and new features.
+NG version is a Rust rewrite of the original version, with bug fixes, improvements and new features.
 
 ## New features
 
@@ -22,15 +22,9 @@ NG version is a Rust rewrite of the original version (https://github.com/Kron4ek
 * Doesn't require Java to work (the launcher itself, not the game)
 * Can work fully offline
 
-## AI
-
-The code was generated entirely locally using Pi and Qwen4-35B-A3B, in an environment with no internet connection. Manually tested by me.
-
-There may be still be bugs. And the code may contain oddities, since it's AI-generated.
-
 ## Download
 
-Check the [**Releases**] page to download the latest launcher version.
+Check the [**Releases**](https://github.com/Kron4ek/minecraft-vortex-launcher-ng/releases) page to download the latest launcher version.
 
 ## Building
 
@@ -55,6 +49,12 @@ The resulting binary is at `target/release/vlauncher`.
 The launcher resolves all relative paths (game directory, config, etc.)
 against the directory containing the executable. Place it in the directory you want to use as the game directory.
 
-### Third-party projects
+## AI
+
+The code was generated entirely locally using Pi and Qwen4-35B-A3B, in an environment with no internet connection. Manually tested by me.
+
+There may be still be bugs. And the code may contain oddities, since it's AI-generated.
+
+## Third-party projects
 
 Thanks to the https://github.com/PrismarineJS/prismarine-auth project for creating a detailed example of how to sign in to a Microsoft account.
