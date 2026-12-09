@@ -17,6 +17,7 @@ Check the [**Releases**](https://github.com/Kron4ek/minecraft-vortex-launcher-ng
 
 * Lightweight and fast
 * Open-Source
+* Cross-platform
 * Supports all Minecraft versions
 * Supports Forge and other APIs
 * Downloads all Minecraft versions
