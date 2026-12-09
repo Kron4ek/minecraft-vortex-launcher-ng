@@ -53,7 +53,7 @@ against the directory containing the executable. Place it in the directory you w
 
 The code was generated entirely locally using Pi and Qwen4-35B-A3B, in an environment with no internet connection. Manually tested by me.
 
-There may be still be bugs. And the code may contain oddities, since it's AI-generated.
+There may still be bugs. And the code may contain oddities, since it's AI-generated.
 
 ## Third-party projects
 
