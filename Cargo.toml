@@ -1,0 +1,39 @@
+[package]
+name = "vlauncher"
+version = "1.0.0"
+edition = "2021"
+authors = ["Kron4ek"]
+description = "Vortex Minecraft Launcher NG - Rust rewrite of the original version, with improvements"
+
+[dependencies]
+# GUI (immediate-mode, cross-platform). eframe re-exports egui, but we list it
+# explicitly to pin the same version for direct use.
+eframe = "0.29"
+egui = "0.29"
+
+# HTTP client for downloading the version manifest, client jars, libraries, assets.
+# blocking feature lets us download from worker threads like the original.
+# rustls-tls avoids a hard openssl system dependency.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+
+# JSON parsing (version manifests, version json, asset index, libraries).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# ZIP extraction for native libraries (natives-linux).
+zip = "2"
+
+# MD5 fingerprint used to derive the offline-mode UUID from "OfflinePlayer:<name>".
+md-5 = "0.10"
+
+# SHA1 used to verify the integrity of downloaded files against the hashes
+# stored in the version JSON / asset index.
+sha1 = "0.10"
+p256 = { version = "0.14.0", features = ["ecdsa"] }
+sha2 = "0.11.3"
+base64 = "0.23.1"
+rand = "0.10.4"
+
+[profile.release]
+opt-level = 3
+lto = true
