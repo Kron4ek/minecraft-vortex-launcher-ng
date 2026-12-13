@@ -34,22 +34,28 @@ const DOWNLOAD_THREADS: usize = 20;
 const MIN_WINDOW_WIDTH: f32 = 360.0;
 const MIN_WINDOW_HEIGHT: f32 = 320.0;
 
-/// Fixed width of the Settings window.
-///
-/// The window is not resizable, so its width comes from its content's desired
-/// width, and inside an `egui::Window` `ui.available_width()` IS that width —
-/// sizing widgets from it feeds the result back into the window and makes
-/// everything grow every frame (past the main window). Widget widths are
-/// therefore clamped to this constant instead.
+/// Initial width of the Settings window. The window is resizable, so this is
+/// only the starting size; widgets size themselves from `ui.available_width()`
+/// and stretch to fill whatever width the window currently has.
 const SETTINGS_WIDTH: f32 = 300.0;
 
-/// Width of the "Browse" button next to the Java path field (must be fixed, see
-/// `SETTINGS_WIDTH`).
+/// Width of the "Browse" button next to the Java path field (fixed).
 const BROWSE_BUTTON_WIDTH: f32 = 70.0;
 
-/// Fixed width of the Profile manager and Add profile windows (kept below
-/// `MIN_WINDOW_WIDTH` so the nested windows always fit inside the main one).
+/// Horizontal margin a [`egui::TextEdit`] adds on top of its `desired_width`
+/// (egui's default `Margin::symmetric(4.0, 2.0)` sums to 8px horizontally).
+/// When a text field shares a row with other widgets, this must be subtracted
+/// from the computed field width so the row fills the window width exactly
+/// instead of overflowing (and growing the window) by 8px every frame.
+const TEXT_EDIT_MARGIN_X: f32 = 8.0;
+
+/// Initial width of the Profile manager and Add profile windows. Both are
+/// resizable; this is only the starting size and widgets adapt to it.
 const PROFILE_MANAGER_WIDTH: f32 = 340.0;
+
+/// Initial height of the Profile manager window (the profile list fills the
+/// space above the Select/Add/Remove buttons and scrolls when it overflows).
+const PROFILE_MANAGER_HEIGHT: f32 = 360.0;
 
 /// Directory the launcher resolves all relative paths against: the directory
 /// containing the executable (mirrors the original's SetCurrentDirectory()).
@@ -874,6 +880,28 @@ impl eframe::App for VLauncher {
     }
 }
 
+/// Render a row of buttons that evenly stretch to fill the full width of the
+/// given UI. Each button gets an equal share of `ui.available_width()` (minus
+/// the inter-button spacing), so the row always spans the whole window and
+/// re-flows when the window is resized. `labels` is a list of `(label,
+/// enabled)` pairs. Returns the index of the clicked button, if any.
+fn full_width_button_row(ui: &mut egui::Ui, labels: &[(&str, bool)]) -> Option<usize> {
+    let gap = ui.spacing().item_spacing.x;
+    let count = labels.len().max(1) as f32;
+    let btn_w = ((ui.available_width() - gap * (count - 1.0)) / count).max(40.0);
+    let btn_h = ui.spacing().interact_size.y;
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        for (i, (label, enabled)) in labels.iter().enumerate() {
+            let btn = egui::Button::new(*label).min_size(egui::vec2(btn_w, btn_h));
+            if ui.add_enabled(*enabled, btn).clicked() {
+                clicked = Some(i);
+            }
+        }
+    });
+    clicked
+}
+
 impl VLauncher {
     fn render_main(&mut self, ui: &mut egui::Ui) {
         // Compute the full usable width once per frame; every widget below is
@@ -1115,16 +1143,18 @@ impl VLauncher {
         let mut browse_java = false;
         egui::Window::new("Vortex Launcher Settings")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
             .collapsible(false)
             .default_width(SETTINGS_WIDTH)
-            .max_width(SETTINGS_WIDTH)
             .show(ctx, |ui| {
-                // Clamped to SETTINGS_WIDTH so the content can never ask for
-                // more than the window allows (see the SETTINGS_WIDTH doc).
-                let field_width = ui.available_width().min(SETTINGS_WIDTH);
+                // Widgets stretch to the window's current width, so resizing
+                // the window re-lays-out everything.
+                let field_width = ui.available_width();
                 let item_gap = ui.spacing().item_spacing.x;
-                let java_field_width = (field_width - BROWSE_BUTTON_WIDTH - item_gap).max(120.0);
+                // Subtract the Browse button, the row gap AND the text field's
+                // own 8px horizontal margin so the row fills exactly.
+                let java_field_width =
+                    (field_width - BROWSE_BUTTON_WIDTH - item_gap - TEXT_EDIT_MARGIN_X).max(120.0);
 
                 ui.add(egui::Label::new("Launch parameters:"));
                 ui.add_enabled(
@@ -1166,16 +1196,19 @@ impl VLauncher {
                 ui.checkbox(&mut self.keep_launcher_open, "Keep the launcher open");
                 ui.add_space(6.0);
 
-                // "Profiles" sits to the left of "Save and apply" on the same line.
-                ui.horizontal(|ui| {
-                    if ui.button("Profiles").clicked() {
+                // "Profiles" and "Save and apply" share the full window width
+                // equally and stretch to fill it.
+                if let Some(i) = full_width_button_row(
+                    ui,
+                    &[("Profiles", true), ("Save and apply", true)],
+                ) {
+                    if i == 0 {
                         self.show_profile_manager = true;
-                    }
-                    if ui.button("Save and apply").clicked() {
+                    } else {
                         self.save_settings_to_config();
                         save_clicked = true;
                     }
-                });
+                }
             });
         // Native file picker for the Java binary. The OS dialog runs on this
         // thread and is modal, so the UI simply pauses until it is dismissed.
@@ -1222,13 +1255,22 @@ impl VLauncher {
 
         egui::Window::new("Profile manager")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
             .collapsible(false)
-            .default_width(PROFILE_MANAGER_WIDTH)
-            .max_width(PROFILE_MANAGER_WIDTH)
+            .default_size([PROFILE_MANAGER_WIDTH, PROFILE_MANAGER_HEIGHT])
             .show(ctx, |ui| {
+                // Reserve the exact height of the button row (plus the spacing
+                // egui inserts around it) so the scrollable list fills precisely
+                // the remaining space. This keeps the window from auto-growing
+                // every frame while still adapting when it is resized.
+                let spacing_y = ui.spacing().item_spacing.y;
+                let btn_h = ui.spacing().interact_size.y;
+                let gap = 6.0;
+                let reserved = gap + btn_h + 2.0 * spacing_y;
+                let list_height = (ui.available_height() - reserved).max(60.0);
+
                 egui::ScrollArea::vertical()
-                    .max_height(220.0)
+                    .max_height(list_height)
                     .show(ui, |ui| {
                         for (i, (name, path)) in entries.iter().enumerate() {
                             let active = if i == 0 {
@@ -1248,18 +1290,16 @@ impl VLauncher {
                             }
                         }
                     });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Select").clicked() {
-                        select_clicked = true;
-                    }
-                    if ui.button("Add").clicked() {
-                        add_clicked = true;
-                    }
-                    if ui.add_enabled(sel > 0, egui::Button::new("Remove")).clicked() {
-                        remove_clicked = true;
-                    }
-                });
+                ui.add_space(gap);
+                match full_width_button_row(
+                    ui,
+                    &[("Select", true), ("Add", true), ("Remove", sel > 0)],
+                ) {
+                    Some(0) => select_clicked = true,
+                    Some(1) => add_clicked = true,
+                    Some(2) => remove_clicked = true,
+                    _ => {}
+                }
             });
 
         if select_clicked {
@@ -1305,16 +1345,17 @@ impl VLauncher {
 
         egui::Window::new("Add profile")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
             .collapsible(false)
             .default_width(PROFILE_MANAGER_WIDTH)
-            .max_width(PROFILE_MANAGER_WIDTH)
             .show(ctx, |ui| {
-                // Clamped to the window width so the content can never ask
-                // for more than the window allows (see SETTINGS_WIDTH).
-                let field_width = ui.available_width().min(PROFILE_MANAGER_WIDTH);
+                // Widgets stretch to the window's current width.
+                let field_width = ui.available_width();
                 let item_gap = ui.spacing().item_spacing.x;
-                let path_field_width = (field_width - BROWSE_BUTTON_WIDTH - item_gap).max(120.0);
+                // Subtract the Browse button, the row gap AND the text field's
+                // own 8px horizontal margin so the row fills exactly.
+                let path_field_width =
+                    (field_width - BROWSE_BUTTON_WIDTH - item_gap - TEXT_EDIT_MARGIN_X).max(120.0);
 
                 ui.add(egui::Label::new("Profile name:"));
                 ui.add(
@@ -1342,14 +1383,13 @@ impl VLauncher {
                 });
                 ui.add_space(6.0);
 
-                ui.horizontal(|ui| {
-                    if ui.button("Add").clicked() {
+                if let Some(i) = full_width_button_row(ui, &[("Add", true), ("Cancel", true)]) {
+                    if i == 0 {
                         add_clicked = true;
-                    }
-                    if ui.button("Cancel").clicked() {
+                    } else {
                         cancel_clicked = true;
                     }
-                });
+                }
             });
 
         // Native folder picker for the game directory. The OS dialog runs on
