@@ -11,6 +11,14 @@ pub struct Config {
 }
 
 impl Config {
+    /// Create an empty configuration that persists to `path`.
+    pub fn new(path: PathBuf) -> Config {
+        Config {
+            path,
+            map: HashMap::new(),
+        }
+    }
+
     /// Load (or create) the preferences file at `path`.
     pub fn load(path: PathBuf) -> Config {
         let mut map = HashMap::new();

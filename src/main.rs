@@ -3,6 +3,7 @@ mod auth;
 mod config;
 mod download;
 mod mc;
+mod profiles;
 mod runtime;
 mod utils;
 
@@ -11,7 +12,7 @@ use config::Config;
 use eframe::egui;
 use mc::{DownloadEntry, LaunchParams};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -46,6 +47,10 @@ const SETTINGS_WIDTH: f32 = 300.0;
 /// `SETTINGS_WIDTH`).
 const BROWSE_BUTTON_WIDTH: f32 = 70.0;
 
+/// Fixed width of the Profile manager and Add profile windows (kept below
+/// `MIN_WINDOW_WIDTH` so the nested windows always fit inside the main one).
+const PROFILE_MANAGER_WIDTH: f32 = 340.0;
+
 /// Directory the launcher resolves all relative paths against: the directory
 /// containing the executable (mirrors the original's SetCurrentDirectory()).
 fn launcher_working_dir() -> PathBuf {
@@ -68,6 +73,9 @@ struct ManifestVersion {
 struct VLauncher {
     working_dir: PathBuf,
     config: Config,
+    /// The profile list (stored next to the executable, never in the working
+    /// directory).
+    profiles: profiles::ProfilesStore,
 
     // main window inputs
     player_name: String,
@@ -77,6 +85,8 @@ struct VLauncher {
 
     // dialogs
     show_settings: bool,
+    show_profile_manager: bool,
+    show_add_profile: bool,
     show_downloader: bool,
     show_progress: bool,
     message: Option<(String, String)>,
@@ -89,6 +99,12 @@ struct VLauncher {
     use_custom_java: bool,
     use_custom_params: bool,
     keep_launcher_open: bool,
+
+    // profile manager state (index into the displayed list; 0 = Default)
+    profile_manager_selected: usize,
+    // "Add profile" dialog fields
+    new_profile_name: String,
+    new_profile_path: String,
 
     // downloader state
     manifest_versions: Vec<ManifestVersion>,
@@ -116,36 +132,24 @@ struct VLauncher {
 
 impl VLauncher {
     fn new() -> Self {
-        let working_dir = launcher_working_dir();
-
-        // Mirror the original launcher's SetCurrentDirectory(): many download
-        // and resource paths are relative, so they must resolve against the
-        // launcher directory regardless of where the app was started from.
-        let _ = std::env::set_current_dir(&working_dir);
-
         std::env::remove_var("_JAVA_OPTIONS");
 
-        let mut config = Config::load(working_dir.join("vortex_launcher.conf"));
-
-        let force = mc::generate_profile_json(&working_dir, &mut config);
-
-        let versions = mc::find_installed_versions(&working_dir);
-
-        let player_name = config.get_string("Name", "PlayerName");
-
-        // Restore any cached Microsoft account session so the user does not
-        // have to sign in again on every run.
-        let auth_manager = Arc::new(Mutex::new(auth::AuthManager::new(&working_dir)));
-        let logged_in = auth_manager.lock().map(|m| m.cached_account()).ok().flatten();
+        // The profiles configuration always lives next to the executable,
+        // independent of the working directory the profiles point at.
+        let launcher_dir = launcher_working_dir();
+        let profiles = profiles::ProfilesStore::load(&launcher_dir);
 
         let mut slf = VLauncher {
-            working_dir,
-            config,
-            player_name,
+            working_dir: launcher_dir.clone(),
+            config: Config::load(launcher_dir.join("vortex_launcher.conf")),
+            profiles,
+            player_name: String::new(),
             ram_amount: String::new(),
-            versions,
+            versions: Vec::new(),
             selected_version: 0,
             show_settings: false,
+            show_profile_manager: false,
+            show_add_profile: false,
             show_downloader: false,
             show_progress: false,
             message: None,
@@ -156,6 +160,9 @@ impl VLauncher {
             use_custom_java: false,
             use_custom_params: false,
             keep_launcher_open: false,
+            profile_manager_selected: 0,
+            new_profile_name: String::new(),
+            new_profile_path: String::new(),
             manifest_versions: Vec::new(),
             show_all_versions: false,
             redownload_all: false,
@@ -164,33 +171,102 @@ impl VLauncher {
             progress: Arc::new(Mutex::new(download::DownloadProgress::default())),
             progress_version: String::new(),
             download_active: false,
-            force_download_missing_libraries: force,
-            auth: auth_manager,
-            logged_in,
+            force_download_missing_libraries: false,
+            auth: Arc::new(Mutex::new(auth::AuthManager::new(&launcher_dir))),
+            logged_in: None,
             login_state: Arc::new(Mutex::new(LoginState::default())),
             login_cancel: Arc::new(AtomicBool::new(false)),
             login_active: false,
             show_login: false,
         };
 
+        // Apply the last selected profile (the built-in "Default" profile =>
+        // the launcher's own directory) so it is used from the very first
+        // frame, exactly like the original's SetCurrentDirectory().
+        let dir = slf.profiles.selected_dir(&launcher_dir);
+        let _ = std::fs::create_dir_all(&dir);
+        slf.set_working_dir(dir);
+
+        slf
+    }
+
+    /// (Re)initialise all working-directory-dependent state: the process CWD
+    /// (download paths are relative and resolve against it), the settings file
+    /// (`vortex_launcher.conf`), `launcher_profiles.json`, the installed
+    /// versions list, the player name, the Microsoft auth cache (which also
+    /// lives inside the working directory) and every settings field. Called at
+    /// startup and whenever the active profile is switched.
+    fn set_working_dir(&mut self, dir: PathBuf) {
+        self.working_dir = dir;
+        // Mirror the original launcher's SetCurrentDirectory(): many download
+        // and resource paths are relative, so they must resolve against the
+        // working directory regardless of where the app was started from.
+        let _ = std::env::set_current_dir(&self.working_dir);
+
+        self.config = Config::load(self.working_dir.join("vortex_launcher.conf"));
+        self.force_download_missing_libraries =
+            mc::generate_profile_json(&self.working_dir, &mut self.config);
+
+        self.versions = mc::find_installed_versions(&self.working_dir);
+        self.selected_version = 0;
+
+        self.player_name = self.config.get_string("Name", "PlayerName");
+
+        // Restore the cached Microsoft account session of THIS working
+        // directory (the auth cache is per-profile) so the user does not have
+        // to sign in again.
+        self.auth = Arc::new(Mutex::new(auth::AuthManager::new(&self.working_dir)));
+        self.logged_in = self
+            .auth
+            .lock()
+            .map(|m| m.cached_account())
+            .ok()
+            .flatten();
+
         // When signed in and no custom player name was saved yet, use the
         // Microsoft account name as the default.
-        if let Some(acc) = &slf.logged_in.clone() {
-            if !slf.config.map_contains("Name") && !acc.username.is_empty() {
-                slf.player_name = acc.username.clone();
+        if let Some(acc) = &self.logged_in.clone() {
+            if !self.config.map_contains("Name") && !acc.username.is_empty() {
+                self.player_name = acc.username.clone();
             }
         }
 
         // Restore previously chosen version if still installed.
-        let chosen = slf.config.get_string("ChosenVer", "");
+        let chosen = self.config.get_string("ChosenVer", "");
         if !chosen.is_empty() {
-            if let Some(pos) = slf.versions.iter().position(|v| v == &chosen) {
-                slf.selected_version = pos;
+            if let Some(pos) = self.versions.iter().position(|v| v == &chosen) {
+                self.selected_version = pos;
             }
         }
 
-        slf.load_settings_from_config();
-        slf
+        self.load_settings_from_config();
+    }
+
+    /// Switch the launcher to `profile` (`None` => the built-in "Default"
+    /// profile, i.e. the launcher's own directory). Creates the directory if
+    /// needed, reloads every working-directory-dependent state, remembers the
+    /// selection for the next launch and refreshes the GUI state.
+    fn switch_profile(&mut self, profile: Option<&profiles::Profile>) {
+        let dir = match profile {
+            Some(p) => p.path.clone(),
+            None => launcher_working_dir(),
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        self.set_working_dir(dir);
+
+        self.profiles
+            .set_selected(profile.map(|p| p.name.as_str()));
+        // Keep the profile-manager highlight in sync (index 0 = Default).
+        self.profile_manager_selected = match profile {
+            None => 0,
+            Some(p) => self
+                .profiles
+                .profiles
+                .iter()
+                .position(|x| x.name == p.name)
+                .map(|i| i + 1)
+                .unwrap_or(0),
+        };
     }
 
     fn load_settings_from_config(&mut self) {
@@ -777,6 +853,12 @@ impl eframe::App for VLauncher {
         if self.show_settings {
             self.render_settings(ctx);
         }
+        if self.show_profile_manager {
+            self.render_profile_manager(ctx);
+        }
+        if self.show_add_profile {
+            self.render_add_profile(ctx);
+        }
         if self.show_downloader {
             self.render_downloader(ctx);
         }
@@ -1084,10 +1166,16 @@ impl VLauncher {
                 ui.checkbox(&mut self.keep_launcher_open, "Keep the launcher open");
                 ui.add_space(6.0);
 
-                if ui.button("Save and apply").clicked() {
-                    self.save_settings_to_config();
-                    save_clicked = true;
-                }
+                // "Profiles" sits to the left of "Save and apply" on the same line.
+                ui.horizontal(|ui| {
+                    if ui.button("Profiles").clicked() {
+                        self.show_profile_manager = true;
+                    }
+                    if ui.button("Save and apply").clicked() {
+                        self.save_settings_to_config();
+                        save_clicked = true;
+                    }
+                });
             });
         // Native file picker for the Java binary. The OS dialog runs on this
         // thread and is modal, so the UI simply pauses until it is dismissed.
@@ -1106,6 +1194,216 @@ impl VLauncher {
         // Same overwrite bug as the progress window: a programmatic close
         // inside the closure was clobbered by `self.show_settings = open`.
         self.show_settings = open && !save_clicked;
+    }
+
+    /// The "Profile manager" window: a list of profiles (name + game path)
+    /// with Select / Add / Remove buttons. Index 0 of the displayed list is
+    /// the built-in "Default" profile (the launcher's own directory); it can
+    /// be selected but not removed.
+    fn render_profile_manager(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_profile_manager;
+        let mut select_clicked = false;
+        let mut add_clicked = false;
+        let mut remove_clicked = false;
+
+        // Displayed entries: Default first, then the stored profiles.
+        let mut entries: Vec<(String, String)> = vec![(
+            "Default".to_string(),
+            launcher_working_dir().display().to_string(),
+        )];
+        for p in &self.profiles.profiles {
+            entries.push((p.name.clone(), p.path.display().to_string()));
+        }
+        if self.profile_manager_selected >= entries.len() {
+            self.profile_manager_selected = entries.len() - 1;
+        }
+        let sel = self.profile_manager_selected;
+        let active_name = self.profiles.selected_profile().map(|p| p.name.clone());
+
+        egui::Window::new("Profile manager")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(PROFILE_MANAGER_WIDTH)
+            .max_width(PROFILE_MANAGER_WIDTH)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for (i, (name, path)) in entries.iter().enumerate() {
+                            let active = if i == 0 {
+                                active_name.is_none()
+                            } else {
+                                active_name.as_deref() == Some(name.as_str())
+                            };
+                            let suffix = if active { "  (active)" } else { "" };
+                            let resp = ui.selectable_label(
+                                i == sel,
+                                egui::RichText::new(format!("{}: {}{}", name, path, suffix)),
+                            );
+                            let clicked = resp.clicked();
+                            resp.on_hover_text(format!("{}: {}", name, path));
+                            if clicked {
+                                self.profile_manager_selected = i;
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Select").clicked() {
+                        select_clicked = true;
+                    }
+                    if ui.button("Add").clicked() {
+                        add_clicked = true;
+                    }
+                    if ui.add_enabled(sel > 0, egui::Button::new("Remove")).clicked() {
+                        remove_clicked = true;
+                    }
+                });
+            });
+
+        if select_clicked {
+            if sel == 0 {
+                self.switch_profile(None);
+            } else if let Some(p) = self.profiles.profiles.get(sel - 1) {
+                let p = p.clone();
+                self.switch_profile(Some(&p));
+            }
+        }
+        if add_clicked {
+            self.show_add_profile = true;
+        }
+        if remove_clicked && sel > 0 {
+            let removed_was_selected = self
+                .profiles
+                .selected_profile()
+                .map(|p| p.name == self.profiles.profiles[sel - 1].name)
+                .unwrap_or(false);
+            self.profiles.remove(sel - 1);
+            if removed_was_selected {
+                // The launcher is no longer pointing at a stored profile:
+                // fall back to the Default one immediately.
+                self.switch_profile(None);
+            } else {
+                // The removed row shifts the list; keep the highlight on the
+                // profile that took its place.
+                self.profile_manager_selected = sel - 1;
+            }
+        }
+
+        self.show_profile_manager = open;
+    }
+
+    /// The "Add profile" window: two editable text fields (profile name and
+    /// game path) plus a folder picker, opened by the profile manager's Add
+    /// button. Profiles with whitespace in their names/paths are supported.
+    fn render_add_profile(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_add_profile;
+        let mut add_clicked = false;
+        let mut cancel_clicked = false;
+        let mut browse_clicked = false;
+
+        egui::Window::new("Add profile")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(PROFILE_MANAGER_WIDTH)
+            .max_width(PROFILE_MANAGER_WIDTH)
+            .show(ctx, |ui| {
+                // Clamped to the window width so the content can never ask
+                // for more than the window allows (see SETTINGS_WIDTH).
+                let field_width = ui.available_width().min(PROFILE_MANAGER_WIDTH);
+                let item_gap = ui.spacing().item_spacing.x;
+                let path_field_width = (field_width - BROWSE_BUTTON_WIDTH - item_gap).max(120.0);
+
+                ui.add(egui::Label::new("Profile name:"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_profile_name)
+                        .desired_width(field_width),
+                );
+                ui.add_space(4.0);
+
+                ui.add(egui::Label::new("Game path:"));
+                // Row: text field + "Browse" button opening a native folder picker.
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_profile_path)
+                            .desired_width(path_field_width),
+                    );
+                    if ui
+                        .add_sized(
+                            [BROWSE_BUTTON_WIDTH, ui.spacing().interact_size.y],
+                            egui::Button::new("Browse"),
+                        )
+                        .clicked()
+                    {
+                        browse_clicked = true;
+                    }
+                });
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    if ui.button("Add").clicked() {
+                        add_clicked = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+
+        // Native folder picker for the game directory. The OS dialog runs on
+        // this thread and is modal, so the UI simply pauses until dismissed.
+        if browse_clicked {
+            if let Some(dir) = rfd::FileDialog::new()
+                .set_title("Select the game (working) directory")
+                .pick_folder()
+            {
+                self.new_profile_path = dir.display().to_string();
+            }
+        }
+
+        if add_clicked {
+            let name = self.new_profile_name.trim().to_string();
+            let path = self.new_profile_path.trim().to_string();
+            if name.is_empty() {
+                self.message =
+                    Some(("Add profile".to_string(), "Enter a profile name.".to_string()));
+            } else if path.is_empty() {
+                self.message =
+                    Some(("Add profile".to_string(), "Enter a game path.".to_string()));
+            } else {
+                // Relative paths are resolved against the launcher directory
+                // so they stay stable across working-directory switches.
+                let path_buf = {
+                    let p = Path::new(&path);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        launcher_working_dir().join(p)
+                    }
+                };
+                match self.profiles.add(name, path_buf) {
+                    Ok(()) => {
+                        self.new_profile_name.clear();
+                        self.new_profile_path.clear();
+                        // Highlight the newly added profile in the list.
+                        self.profile_manager_selected = self.profiles.profiles.len();
+                        self.message = Some((
+                            "Add profile".to_string(),
+                            "Profile added.".to_string(),
+                        ));
+                        open = false;
+                    }
+                    Err(e) => self.message = Some(("Add profile".to_string(), e)),
+                }
+            }
+        }
+
+        if cancel_clicked {
+            open = false;
+        }
+        self.show_add_profile = open;
     }
 
     fn render_downloader(&mut self, ctx: &egui::Context) {
@@ -1310,11 +1608,18 @@ fn quote_windows(arg: &str) -> String {
     out
 }
 
-fn print_help() {
+fn print_help(profile: Option<&profiles::Profile>) {
+    // Show the active profile line only when a non-default profile is in use.
+    let profile_line = match profile {
+        Some(p) => format!(
+            "Using profile: \"{}\" (game path: {})\n",
+            p.name,
+            p.path.display()
+        ),
+        None => String::new(),
+    };
     println!(
-        "Vortex Minecraft Launcher NG v{}\n\
-\
-Usage: vlauncher [OPTIONS]\n\
+        "Vortex Minecraft Launcher NG v{}\n{}Usage: vlauncher [OPTIONS]\n\
 \
 Options:\n\
   --version <id>       Run the specified installed version (launches the game)\n\
@@ -1329,7 +1634,7 @@ Options:\n\
   --help, -h           Show this help and exit\n\
 \
 With no options the launcher opens its graphical window.",
-        LAUNCHER_VERSION
+        LAUNCHER_VERSION, profile_line
     );
 }
 
@@ -1542,12 +1847,16 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        print_help();
+        let launcher_dir = launcher_working_dir();
+        let store = profiles::ProfilesStore::load(&launcher_dir);
+        print_help(store.selected_profile());
         return Ok(());
     }
 
     if args.iter().any(|a| a == "--versions") {
-        let versions = mc::find_installed_versions(&launcher_working_dir());
+        let launcher_dir = launcher_working_dir();
+        let store = profiles::ProfilesStore::load(&launcher_dir);
+        let versions = mc::find_installed_versions(&store.selected_dir(&launcher_dir));
         if versions.is_empty() {
             println!("No versions installed.");
         } else {
