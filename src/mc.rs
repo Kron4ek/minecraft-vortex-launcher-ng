@@ -316,6 +316,53 @@ fn merge_version_json(parent: &Value, child: &Value) -> Value {
     Value::Object(merged)
 }
 
+// ---------------------------------------------------------------------------
+// Java runtime selection
+// ---------------------------------------------------------------------------
+
+/// Resolve the Java binary for launching `version` from the runtimes that
+/// have already been downloaded.
+///
+/// The version JSON's `javaVersion.component` names the runtime this version
+/// needs; when it has been downloaded it lives in `runtime/<component>/`.
+/// On Windows `javaw.exe` is preferred (so no console window is shown),
+/// falling back to `java.exe`; elsewhere the binary is `bin/java`.
+///
+/// Returns `None` when the version has no `javaVersion.component`, the
+/// runtime has not been downloaded, or its Java binary is missing — the
+/// caller then falls back to the system Java.
+pub fn runtime_java_binary(working_dir: &Path, version: &str) -> Option<String> {
+    let json = load_effective_version_json(working_dir, version)?;
+    let component = json
+        .get("javaVersion")
+        .and_then(|jv| jv.get("component"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("");
+    if component.is_empty() {
+        return None;
+    }
+
+    let bin_dir = working_dir.join("runtime").join(component).join("bin");
+
+    if cfg!(windows) {
+        // Prefer javaw.exe so no console window appears; java.exe is the
+        // fallback for runtimes that lack it.
+        for exe in ["javaw.exe", "java.exe"] {
+            let candidate = bin_dir.join(exe);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().to_string());
+            }
+        }
+        return None;
+    }
+
+    let candidate = bin_dir.join("java");
+    if candidate.is_file() {
+        return Some(candidate.to_string_lossy().to_string());
+    }
+    None
+}
+
 /// List installed version ids (directories under `versions/` that contain a
 /// matching `<id>.json`).
 pub fn find_installed_versions(working_dir: &Path) -> Vec<String> {
@@ -1036,6 +1083,59 @@ mod tests {
         let vdir = dir.join("versions").join(id);
         fs::create_dir_all(&vdir).unwrap();
         fs::write(vdir.join(format!("{}.json", id)), value.to_string()).unwrap();
+    }
+
+    #[test]
+    fn test_runtime_java_binary_selection() {
+        let dir = std::env::temp_dir().join("vlauncher_mc_test_runtime_java");
+        let _ = fs::remove_dir_all(&dir);
+
+        // A version whose JSON requires java-runtime-epsilon.
+        write_version(
+            &dir,
+            "needver",
+            &json!({
+                "id": "needver",
+                "javaVersion": {"component": "java-runtime-epsilon", "majorVersion": 25}
+            }),
+        );
+
+        // Runtime not downloaded yet -> None (the system Java is used).
+        assert!(runtime_java_binary(&dir, "needver").is_none());
+
+        // A version without javaVersion -> None as well.
+        write_version(&dir, "plain", &json!({"id": "plain"}));
+        assert!(runtime_java_binary(&dir, "plain").is_none());
+
+        // Runtime downloaded -> its Java binary is returned.
+        let bin = dir.join("runtime").join("java-runtime-epsilon").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        if cfg!(windows) {
+            fs::write(bin.join("javaw.exe"), b"fake").unwrap();
+            fs::write(bin.join("java.exe"), b"fake").unwrap();
+            // javaw.exe is preferred over java.exe.
+            assert_eq!(
+                runtime_java_binary(&dir, "needver").unwrap(),
+                bin.join("javaw.exe").to_string_lossy().to_string()
+            );
+            // Without javaw.exe, java.exe is used instead.
+            fs::remove_file(bin.join("javaw.exe")).unwrap();
+            assert_eq!(
+                runtime_java_binary(&dir, "needver").unwrap(),
+                bin.join("java.exe").to_string_lossy().to_string()
+            );
+            // With neither, fall back to the system Java.
+            fs::remove_file(bin.join("java.exe")).unwrap();
+            assert!(runtime_java_binary(&dir, "needver").is_none());
+        } else {
+            fs::write(bin.join("java"), b"fake").unwrap();
+            assert_eq!(
+                runtime_java_binary(&dir, "needver").unwrap(),
+                bin.join("java").to_string_lossy().to_string()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

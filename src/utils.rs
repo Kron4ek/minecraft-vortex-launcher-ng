@@ -220,11 +220,11 @@ pub fn classpath_separator() -> &'static str {
 
 /// Default value used for the "Path to Java binary" setting.
 ///
-/// On Windows we rely on `java.exe` being found through `PATH` instead of
-/// hardcoding a FHS-style path like `/usr/bin/java`.
+/// On Windows we rely on `javaw.exe` being found through `PATH` (no console
+/// window) instead of hardcoding a FHS-style path like `/usr/bin/java`.
 pub fn default_java_binary() -> &'static str {
     if std::env::consts::OS == "windows" {
-        "java.exe"
+        "javaw.exe"
     } else {
         "/usr/bin/java"
     }

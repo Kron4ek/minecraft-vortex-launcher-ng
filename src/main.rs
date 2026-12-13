@@ -198,7 +198,7 @@ impl VLauncher {
             "LaunchArguments",
             "-Xss1M -XX:+UnlockExperimentalVMOptions -XX:+UseG1GC -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 -XX:MaxGCPauseMillis=50 -XX:G1HeapRegionSize=32M",
         );
-        // On Windows this defaults to `java.exe`, which is resolved through
+        // On Windows this defaults to `javaw.exe`, which is resolved through
         // PATH; elsewhere it defaults to the usual FHS location.
         self.java_path =
             self.config.get_string("JavaPath", utils::default_java_binary());
@@ -270,10 +270,18 @@ impl VLauncher {
         let download_missing_libraries =
             self.download_missing_libs || self.force_download_missing_libraries;
 
+        // Java selection, in priority order:
+        //  1. "Use custom Java" -> the configured path always wins;
+        //  2. the Java runtime named by the version JSON
+        //     (`javaVersion.component`), when it has been downloaded to
+        //     `runtime/<component>/`;
+        //  3. the system Java: `javaw.exe` through PATH on Windows, `java`
+        //     elsewhere.
         let java_binary = if self.use_custom_java && !self.java_path.is_empty() {
             self.java_path.clone()
         } else {
-            "java".to_string()
+            mc::runtime_java_binary(&self.working_dir, &client_version)
+                .unwrap_or_else(system_java_binary)
         };
 
         // RAM must be a non-negative integer; anything else is treated as
@@ -702,6 +710,17 @@ fn extract_manifest_versions(json: &Value) -> Vec<ManifestVersion> {
         }
     }
     out
+}
+
+/// The system Java used when no downloaded runtime applies: `javaw.exe`
+/// (resolved through PATH, so no console window appears) on Windows, `java`
+/// elsewhere.
+fn system_java_binary() -> String {
+    if cfg!(windows) {
+        "javaw.exe".to_string()
+    } else {
+        "java".to_string()
+    }
 }
 
 // ---------------------------------------------------------------------------
