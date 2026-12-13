@@ -1,6 +1,6 @@
 [package]
 name = "vlauncher"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 authors = ["Kron4ek"]
 description = "Vortex Minecraft Launcher NG - Rust rewrite of the original version, with improvements"
