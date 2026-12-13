@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub const LAUNCHER_VERSION: &str = "1.1";
+pub const LAUNCHER_VERSION: &str = "1.2";
 pub const LAUNCHER_DEVELOPER: &str = "Kron4ek";
 
 const VERSION_MANIFEST_URL: &str =
@@ -31,8 +31,8 @@ const DOWNLOAD_THREADS: usize = 20;
 // biggest nested window (Settings, including its title bar and borders) always
 // fits inside the main window, so nested windows are never cropped. Adjust
 // these if a nested window ever grows taller/wider than the main window can be.
-const MIN_WINDOW_WIDTH: f32 = 360.0;
-const MIN_WINDOW_HEIGHT: f32 = 320.0;
+const MIN_WINDOW_WIDTH: f32 = 370.0;
+const MIN_WINDOW_HEIGHT: f32 = 330.0;
 
 /// Initial width of the Settings window. The window is resizable, so this is
 /// only the starting size; widgets size themselves from `ui.available_width()`
@@ -51,11 +51,11 @@ const TEXT_EDIT_MARGIN_X: f32 = 8.0;
 
 /// Initial width of the Profile manager and Add profile windows. Both are
 /// resizable; this is only the starting size and widgets adapt to it.
-const PROFILE_MANAGER_WIDTH: f32 = 340.0;
+const PROFILE_MANAGER_WIDTH: f32 = 280.0;
 
 /// Initial height of the Profile manager window (the profile list fills the
 /// space above the Select/Add/Remove buttons and scrolls when it overflows).
-const PROFILE_MANAGER_HEIGHT: f32 = 360.0;
+const PROFILE_MANAGER_HEIGHT: f32 = 250.0;
 
 /// Directory the launcher resolves all relative paths against: the directory
 /// containing the executable (mirrors the original's SetCurrentDirectory()).
