@@ -4145,6 +4145,7 @@ dependencies = [
  "base64 0.23.1",
  "eframe",
  "egui",
+ "lzma-rs",
  "md-5",
  "p256",
  "rand 0.10.5",

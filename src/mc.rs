@@ -21,13 +21,24 @@ use crate::utils;
 
 /// A single file to download: remote URL -> local path, with expected size and
 /// (when known) the expected SHA1 hex digest used to verify integrity.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DownloadEntry {
     pub url: String,
     pub path: String,
     pub size: i64,
     /// Expected SHA1 hex digest; empty when the source provides none.
     pub hash: String,
+    /// When non-empty, the payload served at `url` is an LZMA stream whose
+    /// SHA1 is this value; it is decompressed before being written to
+    /// `path` (Java runtime files are served lzma-compressed). The digest of
+    /// the decompressed file is `hash`.
+    pub lzma_hash: String,
+    /// When non-empty, this entry is a local copy from this path instead of
+    /// a network download (Java runtime manifest `link` entries). The copy
+    /// is made after all network downloads have completed.
+    pub copy_from: String,
+    /// Mark the file executable after writing it (no-op on Windows).
+    pub executable: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -445,6 +456,7 @@ pub fn process_libraries(
                             path: format!("libraries/{}.jar", base_repo),
                             size,
                             hash,
+                            ..Default::default()
                         });
                     }
                 }
@@ -455,6 +467,7 @@ pub fn process_libraries(
                         path: format!("libraries/{}.jar", nat_repo),
                         size: nat_size,
                         hash: nat_hash,
+                        ..Default::default()
                     });
                 }
             }
@@ -481,6 +494,7 @@ pub fn process_libraries(
                     path: format!("libraries/{}.jar", base_repo),
                     size,
                     hash,
+                    ..Default::default()
                 });
             }
         }

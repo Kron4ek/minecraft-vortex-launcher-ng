@@ -3,6 +3,7 @@ mod auth;
 mod config;
 mod download;
 mod mc;
+mod runtime;
 mod utils;
 
 use auth::{Account, LoginState, Phase};
@@ -506,7 +507,10 @@ impl VLauncher {
         match download::http_get(&url) {
             Some(text) => {
                 let _ = std::fs::write(&json_path, &text);
-                let entries = self.build_download_list(&version, &text);
+                let (entries, runtime_warning) = self.build_download_list(&version, &text);
+                if let Some(w) = runtime_warning {
+                    self.message = Some(("Warning".to_string(), w));
+                }
                 self.launch_download(entries, &version);
             }
             None => {
@@ -519,7 +523,15 @@ impl VLauncher {
     }
 
     /// Build the full list of files to download for a version.
-    fn build_download_list(&self, version: &str, version_json_text: &str) -> Vec<DownloadEntry> {
+    ///
+    /// Returns the download entries plus an optional warning describing a
+    /// problem that did not stop the download (currently: the Java runtime
+    /// required by the version could not be fetched).
+    fn build_download_list(
+        &self,
+        version: &str,
+        version_json_text: &str,
+    ) -> (Vec<DownloadEntry>, Option<String>) {
         let mut entries: Vec<DownloadEntry> = Vec::new();
         // Use the fully resolved (recursive inheritsFrom-merged) version JSON
         // so that mod-loader versions (Fabric/Forge/OptiFine) also download
@@ -576,6 +588,7 @@ impl VLauncher {
                         path: format!("assets/log_configs/{}", id),
                         size,
                         hash: sha1.to_string(),
+                        ..Default::default()
                     });
                 }
             }
@@ -601,6 +614,7 @@ impl VLauncher {
                                 path: format!("assets/objects/{}/{}", &hash[0..2], hash),
                                 size,
                                 hash: hash.to_string(),
+                                ..Default::default()
                             });
                         }
                     }
@@ -619,6 +633,7 @@ impl VLauncher {
                     path: format!("versions/{}/{}.jar", version, version),
                     size,
                     hash: sha1.to_string(),
+                    ..Default::default()
                 });
             }
         }
@@ -627,7 +642,26 @@ impl VLauncher {
         let (_, lib_entries) = mc::process_libraries(&json, &self.working_dir, version, true);
         entries.extend(lib_entries);
 
-        entries
+        // Java runtime required by this version. The version JSON's
+        // `javaVersion.component` names a runtime from Mojang's runtime
+        // index; its files are downloaded together with the game files and
+        // obey the same "Redownload all files" / SHA1 policies (see
+        // src/runtime.rs and src/download.rs).
+        let mut runtime_warning = None;
+        if let Some(component) = json
+            .get("javaVersion")
+            .and_then(|jv| jv.get("component"))
+            .and_then(|c| c.as_str())
+        {
+            if !component.is_empty() {
+                match runtime::build_runtime_download_entries(component) {
+                    Ok(runtime_entries) => entries.extend(runtime_entries),
+                    Err(e) => runtime_warning = Some(e),
+                }
+            }
+        }
+
+        (entries, runtime_warning)
     }
 
     fn launch_download(&mut self, entries: Vec<DownloadEntry>, version: &str) {
@@ -1362,7 +1396,10 @@ fn run_cli_download(args: &[String], pos: usize, redownload: bool) -> eframe::Re
     };
     let _ = std::fs::write(&json_path, &version_json);
 
-    let entries = app.build_download_list(&version, &version_json);
+    let (entries, runtime_warning) = app.build_download_list(&version, &version_json);
+    if let Some(w) = runtime_warning {
+        println!("Warning: {}", w.replace('\n', " "));
+    }
     if entries.is_empty() {
         println!("Nothing to download for '{}'.", version);
         return Ok(());

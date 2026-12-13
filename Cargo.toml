@@ -34,6 +34,7 @@ sha2 = "0.11.3"
 base64 = "0.23.1"
 rand = "0.10.4"
 rfd = "0.18.0"
+lzma-rs = "0.3.0"
 
 [profile.release]
 opt-level = 3

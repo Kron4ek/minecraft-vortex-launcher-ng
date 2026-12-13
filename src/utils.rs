@@ -36,6 +36,22 @@ pub fn md5_hex(input: &str) -> String {
     out
 }
 
+/// Lowercase hex encoding of a digest / byte slice.
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+/// Compute the SHA1 hex digest of an in-memory byte slice.
+pub fn sha1_hex_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(bytes);
+    hex_encode(&hasher.finalize())
+}
+
 /// Compute the SHA1 hex digest of a file, streaming it in chunks so large
 /// jars/assets are not loaded whole into memory. Returns an empty string if
 /// the file cannot be read.
@@ -54,11 +70,7 @@ pub fn sha1_hex(path: &Path) -> String {
         }
     }
     let digest = hasher.finalize();
-    let mut out = String::with_capacity(40);
-    for b in digest.iter() {
-        out.push_str(&format!("{:02x}", b));
-    }
-    out
+    hex_encode(&digest)
 }
 
 // ---------------------------------------------------------------------------
