@@ -102,10 +102,7 @@ fn rule_matches_os(rule: &Value) -> bool {
     // Feature constraint: this offline launcher provides no optional features
     // (demo, custom resolution, quick play), so any feature-gated rule is a
     // non-match.
-    if rule.get("features").is_some() {
-        return false;
-    }
-    true
+    rule.get("features").is_none()
 }
 
 // ---------------------------------------------------------------------------
@@ -170,14 +167,9 @@ pub fn inherits_from_chain(working_dir: &Path, version: &str) -> Vec<String> {
     let mut chain: Vec<String> = Vec::new();
     let mut visited = vec![version.to_string()];
     let mut current = version.to_string();
-    loop {
-        let json = match serde_json::from_str::<Value>(&utils::file_read(&version_json_path(
-            working_dir,
-            &current,
-        ))) {
-            Ok(v) => v,
-            Err(_) => break,
-        };
+    while let Ok(json) = serde_json::from_str::<Value>(&utils::file_read(&version_json_path(
+        working_dir, &current,
+    ))) {
         match json.get("inheritsFrom").and_then(|v| v.as_str()) {
             Some(parent) if !parent.is_empty() && !visited.iter().any(|v| v == parent) => {
                 visited.push(parent.to_string());
@@ -261,18 +253,19 @@ fn merge_version_json(parent: &Value, child: &Value) -> Value {
             "libraries" => {
                 let mut libs: Vec<Value> = Vec::new();
                 let mut seen: Vec<String> = Vec::new();
-                for list in [child_val.as_array(), parent.get("libraries").and_then(|v| v.as_array())] {
-                    if let Some(arr) = list {
-                        for lib in arr {
-                            let coord = lib.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                            if coord.is_empty() {
-                                libs.push(lib.clone());
-                                continue;
-                            }
-                            if !seen.iter().any(|c| c == coord) {
-                                seen.push(coord.to_string());
-                                libs.push(lib.clone());
-                            }
+                for arr in [child_val.as_array(), parent.get("libraries").and_then(|v| v.as_array())]
+                    .into_iter()
+                    .flatten()
+                {
+                    for lib in arr {
+                        let coord = lib.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                        if coord.is_empty() {
+                            libs.push(lib.clone());
+                            continue;
+                        }
+                        if !seen.iter().any(|c| c == coord) {
+                            seen.push(coord.to_string());
+                            libs.push(lib.clone());
                         }
                     }
                 }

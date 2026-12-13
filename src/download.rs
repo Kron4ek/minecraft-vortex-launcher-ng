@@ -305,10 +305,10 @@ pub fn download_entries(
 
                     let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
                     p.done += 1;
-                    if result.is_err() {
+                    if let Err(err) = result {
                         *failed.lock().unwrap_or_else(|e| e.into_inner()) += 1;
                         p.failed += 1;
-                        eprintln!("Failed to download {}: {}", entry.path, result.unwrap_err());
+                        eprintln!("Failed to download {}: {}", entry.path, err);
                     }
                     p.message = format!("Files remaining: {}", p.total.saturating_sub(p.done));
                 }
@@ -323,10 +323,10 @@ pub fn download_entries(
 
         let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
         p.done += 1;
-        if result.is_err() {
+        if let Err(err) = result {
             *failed.lock().unwrap_or_else(|e| e.into_inner()) += 1;
             p.failed += 1;
-            eprintln!("Failed to copy {}: {}", entry.path, result.unwrap_err());
+            eprintln!("Failed to copy {}: {}", entry.path, err);
         }
         p.message = format!("Files remaining: {}", p.total.saturating_sub(p.done));
     }

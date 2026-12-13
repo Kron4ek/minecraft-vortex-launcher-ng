@@ -926,6 +926,7 @@ impl VLauncher {
     }
 
     /// The actual main-window widgets (see `render_main` for the metrics).
+    #[allow(clippy::too_many_arguments)]
     fn render_main_inner(
         &mut self,
         ui: &mut egui::Ui,
@@ -981,7 +982,7 @@ impl VLauncher {
             && !versions_empty
         {
             let ctx = ui.ctx();
-            self.do_play(&ctx);
+            self.do_play(ctx);
         }
         ui.add_space(gap);
         if ui
@@ -1786,7 +1787,7 @@ fn run_cli_download(args: &[String], pos: usize, redownload: bool) -> eframe::Re
         };
         if total > 0 && (done != last_done || finished) {
             last_done = done;
-            let percent = if total == 0 { 100 } else { done * 100 / total };
+            let percent = (done * 100).checked_div(total).unwrap_or(100);
             print!(
                 "\rDownloading {}: {}/{} files ({}%)   ",
                 version,
