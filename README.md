@@ -12,6 +12,8 @@ Check the [**Releases**](https://github.com/Kron4ek/minecraft-vortex-launcher-ng
 
 - **Microsoft account login** — you can now sign in to your Microsoft account to play on servers that require authentication. The game must be purchased, of course.
 - **Command line interface** — it is now possible use the launcher without graphical interface, you can run the game and download game files from the CLI.
+- **Profile manager** - it is now possible to use different game directories within a single instance of the launcher. Each with its own settings, versions, mods, etc.
+- **Automatic handling of Java runtimes** - the launcher automatically downloads the appropriate Java runtime when you download the game files and uses it to launch the game. If you want, you can still use custom Java runtimes by enabling the "Use custom Java" option in the launcher settings.
 
 ## Features
 
