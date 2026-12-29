@@ -218,11 +218,15 @@ pub fn load_effective_version_json(working_dir: &Path, version: &str) -> Option<
             _ => break,
         };
         visited.push(parent_id.clone());
-        let parent = serde_json::from_str::<Value>(&utils::file_read(&version_json_path(
+        // A missing/corrupt parent JSON should not discard the child: merge
+        // what we have rather than failing the whole load.
+        let parent = match serde_json::from_str::<Value>(&utils::file_read(&version_json_path(
             working_dir,
             &parent_id,
-        )))
-        .ok()?;
+        ))) {
+            Ok(p) => p,
+            Err(_) => break,
+        };
         chain.push(parent);
     }
 
@@ -474,14 +478,41 @@ pub fn process_libraries(
         // `classifiers` hold the per-OS native jars. Fetch both, extract the
         // natives for the current OS, and keep the base jar on the classpath.
         if has_old_natives_member && !is_natives_classifier {
-            let os_natives = lib
-                .get("natives")
-                .and_then(|n| n.get(utils::current_os_name()))
-                .and_then(|c| c.as_str())
-                .unwrap_or(platform_natives.as_str());
             let base_abs = working_dir
                 .join("libraries")
                 .join(format!("{}.jar", base_repo));
+            // Legacy `natives` is keyed by OS name; if this OS has no entry
+            // there are no natives to fetch for it (do not guess a classifier
+            // name that does not exist in `downloads.classifiers`).
+            let os_natives = match lib
+                .get("natives")
+                .and_then(|n| n.get(utils::current_os_name()))
+                .and_then(|c| c.as_str())
+            {
+                Some(c) => c.to_string(),
+                None => {
+                    if prepare_for_download {
+                        if let Some(artifact) = lib.get("downloads").and_then(|d| d.get("artifact")) {
+                            let (url, size, hash) = download_obj_info(artifact);
+                            if !url.is_empty() {
+                                downloads.push(DownloadEntry {
+                                    url,
+                                    path: format!("libraries/{}.jar", base_repo),
+                                    size,
+                                    hash,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
+                    classpath.push_str(&format!(
+                        "{}{}",
+                        base_abs.display(),
+                        utils::classpath_separator()
+                    ));
+                    continue;
+                }
+            };
             let nat_repo = format!("{}-{}", base_repo, os_natives);
             let nat_abs = working_dir
                 .join("libraries")
@@ -500,7 +531,8 @@ pub fn process_libraries(
                         });
                     }
                 }
-                let (nat_url, nat_size, nat_hash) = classifier_download_url(lib, &nat_repo);
+                let (nat_url, nat_size, nat_hash) =
+                    classifier_download_url(lib, &nat_repo, &os_natives);
                 if !nat_url.is_empty() {
                     downloads.push(DownloadEntry {
                         url: nat_url,
@@ -604,13 +636,17 @@ fn library_download_info(lib: &Value, ln: &LibName, repo_path: &str) -> (String,
 
 /// Resolve the download URL + size + sha1 for a specific classifier jar. Used
 /// for legacy `natives`-member libraries whose per-OS native jars live under
-/// `downloads.classifiers`.
-fn classifier_download_url(lib: &Value, nat_repo: &str) -> (String, i64, String) {
+/// `downloads.classifiers`, keyed by the value of the `natives` member for
+/// the current OS (e.g. `"windows"` / `"linux"` / `"osx"`), not by the
+/// modern `natives-<os>` classifier name.
+fn classifier_download_url(lib: &Value, nat_repo: &str, os_natives: &str) -> (String, i64, String) {
     if let Some(classifiers) = lib.get("downloads").and_then(|d| d.get("classifiers")) {
-        if let Some(nat) = classifiers.get(utils::natives_classifier()) {
-            let (url, size, hash) = download_obj_info(nat);
-            if !url.is_empty() {
-                return (url, size, hash);
+        for key in [os_natives, utils::natives_classifier().as_str()] {
+            if let Some(nat) = classifiers.get(key) {
+                let (url, size, hash) = download_obj_info(nat);
+                if !url.is_empty() {
+                    return (url, size, hash);
+                }
             }
         }
     }
@@ -828,6 +864,17 @@ pub fn build_launch_args(
 
     let mut assets_index = assets_index;
     if assets_index.is_empty() {
+        // Modern JSONs carry the index id in `assetIndex.id` even when the
+        // legacy `assets` field is absent; only fall back to the release-time
+        // heuristic for ancient versions that have neither.
+        assets_index = version_json
+            .get("assetIndex")
+            .and_then(|a| a.get("id"))
+            .and_then(|i| i.as_str())
+            .unwrap_or("")
+            .to_string();
+    }
+    if assets_index.is_empty() {
         assets_index = if release_time > 0 && release_time < 734925 {
             "pre-1.6".to_string()
         } else {
@@ -846,7 +893,12 @@ pub fn build_launch_args(
         .and_then(|c| c.get("file"))
         .and_then(|f| f.get("id"))
         .and_then(|id| id.as_str())
-        .map(|id| format!("-Dlog4j.configurationFile=assets/log_configs/{}", id))
+        .map(|id| {
+            format!(
+                "-Dlog4j.configurationFile={}",
+                working_dir.join("assets").join("log_configs").join(id).display()
+            )
+        })
         .unwrap_or_default();
 
     // --- main class ---------------------------------------------------------
@@ -886,7 +938,14 @@ pub fn build_launch_args(
     let arguments = version_json.get("arguments");
     let minecraft_arguments = version_json.get("minecraftArguments");
 
-    if let Some(args_obj) = arguments {
+    // An `arguments` object with neither a `jvm` nor a `game` list (e.g. an
+    // empty object) carries no usable modern arguments: fall through to the
+    // legacy `minecraftArguments` handling, which also supplies `-cp`.
+    let is_modern = arguments
+        .and_then(|a| a.get("jvm").or_else(|| a.get("game")))
+        .is_some();
+    if is_modern {
+        let args_obj = arguments.unwrap();
         // Modern format.
         if !params.use_custom_params {
             // Inject the JSON's default-user-jvm tuning only when the user has
@@ -990,7 +1049,10 @@ pub fn build_launch_args(
             .replace("${auth_player_name}", &params.player_name)
             .replace("${version_name}", client_version)
             .replace("${game_directory}", &params.working_dir.display().to_string())
-            .replace("${assets_root}", "assets")
+            .replace(
+                "${assets_root}",
+                &working_dir.join("assets").display().to_string(),
+            )
             .replace("${auth_uuid}", &uuid)
             .replace("${auth_access_token}", &access_token)
             .replace("${clientid}", "0000")
@@ -1000,9 +1062,15 @@ pub fn build_launch_args(
             .replace("${version_type}", "release")
             .replace("${assets_index_name}", &assets_index)
             .replace("${auth_session}", &access_token)
-            .replace("${game_assets}", "resources")
+            .replace(
+                "${game_assets}",
+                &working_dir.join("resources").display().to_string(),
+            )
             .replace("${classpath}", &classpath)
-            .replace("${library_directory}", "libraries")
+            .replace(
+                "${library_directory}",
+                &working_dir.join("libraries").display().to_string(),
+            )
             .replace("${classpath_separator}", utils::classpath_separator())
             .replace("${natives_directory}", &natives_path.display().to_string())
             .replace("${launcher_name}", "vortex")
@@ -1035,15 +1103,19 @@ pub fn generate_profile_json(working_dir: &Path, config: &mut Config) -> bool {
     let last_size = config.get_int("LastProfilesJsonSize", 89);
     let mut size = utils::file_size(&file);
 
+    let mut recreated = false;
     if size <= 0 {
         let _ = fs::remove_file(&file);
         let contents = "{ \"profiles\": { \"justProfile\": { \"name\": \"justProfile\", \"lastVersionId\": \"1.12.2\" } } }\r\n";
         if fs::write(&file, contents).is_ok() {
             size = utils::file_size(&file);
+            recreated = true;
         }
     }
 
-    let force = size != last_size as i64;
+    // A (re)created file counts as changed even if the default content size
+    // happens to equal the previously recorded size.
+    let force = recreated || size != last_size as i64;
     config.set_int("LastProfilesJsonSize", size as i32);
     force
 }
@@ -1052,17 +1124,30 @@ pub fn generate_profile_json(working_dir: &Path, config: &mut Config) -> bool {
 /// `removeSpacesFromVersionName`).
 pub fn remove_spaces_from_version_name(working_dir: &Path, version: &str) -> String {
     let new_name = version.replace(' ', "-");
+    if new_name == version {
+        return new_name;
+    }
     let base = working_dir.join("versions");
+    let old_dir = base.join(version);
+    // The JSON is authoritative: discovery and loading key off `<id>.json`,
+    // so rename it first. Best-effort rename the jar too (it may not exist
+    // for mod-loader versions), then rename the directory only if the JSON
+    // rename succeeded, otherwise leave the old directory untouched.
     let _ = fs::rename(
-        base.join(version).join(format!("{}.jar", version)),
-        base.join(version).join(format!("{}.jar", new_name)),
+        old_dir.join(format!("{}.jar", version)),
+        old_dir.join(format!("{}.jar", new_name)),
     );
-    let _ = fs::rename(
-        base.join(version).join(format!("{}.json", version)),
-        base.join(version).join(format!("{}.json", new_name)),
-    );
-    let _ = fs::rename(base.join(version), base.join(&new_name));
-    new_name
+    let json_ok = fs::rename(
+        old_dir.join(format!("{}.json", version)),
+        old_dir.join(format!("{}.json", new_name)),
+    )
+    .is_ok();
+    if json_ok {
+        let _ = fs::rename(old_dir, base.join(&new_name));
+        new_name
+    } else {
+        version.to_string()
+    }
 }
 
 
@@ -1289,5 +1374,85 @@ mod tests {
         let matches = rules_allow(Some(&Value::Array(vec![rule.clone()])));
         let expected = std::env::consts::ARCH == "x86";
         assert_eq!(matches, expected);
+    }
+
+    #[test]
+    fn test_build_launch_args_absolute_placeholders_and_asset_index_id() {
+        #[cfg(windows)]
+        return;
+        let dir = std::env::temp_dir().join("vlauncher_mc_test_build_args");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Fake java that only answers `-version`.
+        let fake_java = dir.join("fake-java");
+        fs::write(&fake_java, "#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_java, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        write_version(
+            &dir,
+            "testver",
+            &json!({
+                "id": "testver",
+                "mainClass": "com.example.Main",
+                // No legacy `assets` field: the index id must come from
+                // `assetIndex.id`.
+                "assetIndex": {"id": "42"},
+                "libraries": [],
+                "arguments": {
+                    "jvm": ["-cp", "${classpath}", "-Dlib=${library_directory}"],
+                    "game": ["--assetsDir", "${assets_root}", "--assetIndex", "${assets_index_name}", "--gameDir", "${game_directory}"]
+                }
+            }),
+        );
+        fs::write(dir.join("versions/testver/testver.jar"), b"jar").unwrap();
+
+        let params = LaunchParams {
+            player_name: "Tester".to_string(),
+            client_version: "testver".to_string(),
+            ram_amount: "1024".to_string(),
+            java_binary: fake_java.display().to_string(),
+            custom_launch_args: String::new(),
+            use_custom_params: false,
+            working_dir: dir.clone(),
+            access_token: None,
+            profile_uuid: None,
+            xuid: None,
+        };
+        let args = build_launch_args(&params, false).expect("launch args");
+        assert!(args.iter().any(|a| a == &dir.join("assets").display().to_string()), "assets_root not absolute: {args:?}");
+        assert!(args.iter().any(|a| a.ends_with(&dir.join("libraries").display().to_string())), "library_directory not absolute: {args:?}");
+        assert!(args.iter().any(|a| a == "42"), "assetIndex.id not used: {args:?}");
+        assert!(args.iter().any(|a| a == &dir.display().to_string()), "game_directory wrong: {args:?}");
+        assert!(args.iter().any(|a| a == "-Xmx1024M"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_child_json_used_when_parent_missing() {
+        let dir = std::env::temp_dir().join("vlauncher_mc_test_missing_parent");
+        let _ = fs::remove_dir_all(&dir);
+        write_version(
+            &dir,
+            "orphan",
+            &json!({"id": "orphan", "inheritsFrom": "gone", "mainClass": "OrphanMain"}),
+        );
+        let merged = load_effective_version_json(&dir, "orphan").expect("child alone");
+        assert_eq!(merged.get("mainClass").and_then(|v| v.as_str()), Some("OrphanMain"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remove_spaces_noop_without_spaces() {
+        let dir = std::env::temp_dir().join("vlauncher_mc_test_spaces");
+        let _ = fs::remove_dir_all(&dir);
+        write_version(&dir, "plain-id", &json!({"id": "plain-id"}));
+        assert_eq!(remove_spaces_from_version_name(&dir, "plain-id"), "plain-id");
+        assert!(dir.join("versions/plain-id/plain-id.json").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
