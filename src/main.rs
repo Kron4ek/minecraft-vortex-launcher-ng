@@ -204,6 +204,15 @@ impl VLauncher {
     /// startup and whenever the active profile is switched.
     fn set_working_dir(&mut self, dir: PathBuf) {
         self.working_dir = dir;
+        // A login started for the previous directory writes into the old
+        // auth cache; cancel it so it cannot overwrite this directory's
+        // session when it finishes.
+        self.login_cancel.store(true, Ordering::SeqCst);
+        self.login_active = false;
+        self.show_login = false;
+        self.downloader_busy = false;
+        self.show_downloader = false;
+        self.show_progress = false;
         // Mirror the original launcher's SetCurrentDirectory(): many download
         // and resource paths are relative, so they must resolve against the
         // working directory regardless of where the app was started from.
@@ -328,9 +337,10 @@ impl VLauncher {
                 .lock()
                 .ok()
                 .and_then(|mut mgr| mgr.silent_reauth());
-            if let Some(acc) = refreshed {
-                self.logged_in = Some(acc);
-            }
+            // silent_reauth returns None when the session (and its refresh
+            // token) expired: fall back to offline mode instead of launching
+            // with the stale access token.
+            self.logged_in = refreshed;
         }
 
         let ram_amount = self.ram_amount.trim().to_string();
@@ -344,6 +354,12 @@ impl VLauncher {
         // Version names with spaces are renamed (mirrors original).
         if client_version.contains(' ') {
             client_version = mc::remove_spaces_from_version_name(&self.working_dir, &client_version);
+            // Keep the combo-box list in sync with the rename.
+            if let Some(slot) = self.versions.get_mut(self.selected_version) {
+                if *slot != client_version {
+                    *slot = client_version.clone();
+                }
+            }
         }
         if player_name.contains(' ') {
             player_name = player_name.replace(' ', "");
@@ -446,9 +462,9 @@ impl VLauncher {
         match self.play() {
             Ok(warning) => {
                 if let Some(w) = warning {
+                    // Keep the window open so the warning is actually seen.
                     self.message = Some(("Warning".to_string(), w));
-                }
-                if !self.keep_launcher_open {
+                } else if !self.keep_launcher_open {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -579,6 +595,9 @@ impl VLauncher {
     }
 
     fn start_download(&mut self) {
+        if self.downloader_busy || self.download_active {
+            return;
+        }
         let list: Vec<&ManifestVersion> = self.filtered_manifest_versions();
         let version = match list.get(self.selected_manifest_version) {
             Some(v) => v.id.clone(),
@@ -630,13 +649,27 @@ impl VLauncher {
         let json: Value = mc::load_effective_version_json(&self.working_dir, version)
             .unwrap_or_else(|| serde_json::from_str(version_json_text).unwrap_or_default());
 
-        // Asset index.
-        let assets_index = json
+        // Asset index id: legacy `assets` field, else `assetIndex.id`
+        // (modern JSONs may omit the former).
+        let mut assets_index = json
             .get("assets")
             .and_then(|a| a.as_str())
             .unwrap_or("")
             .to_string();
+        if assets_index.is_empty() {
+            assets_index = json
+                .get("assetIndex")
+                .and_then(|a| a.get("id"))
+                .and_then(|i| i.as_str())
+                .unwrap_or("")
+                .to_string();
+        }
         if let Some(asset_index_obj) = json.get("assetIndex") {
+            if assets_index.is_empty() {
+                // No usable index name (and no assetIndex URL target): the
+                // block below would write to `assets/indexes/.json`.
+                // Skip it; the client jar/libraries are still downloaded.
+            } else {
             let asset_url = asset_index_obj
                 .get("url")
                 .and_then(|u| u.as_str())
@@ -710,22 +743,35 @@ impl VLauncher {
                     }
                 }
             }
+            }
         }
 
-        // Client jar.
-        if let Some(client) = json.get("downloads").and_then(|d| d.get("client")) {
-            let u = client.get("url").and_then(|u| u.as_str()).unwrap_or("");
-            let size = client.get("size").and_then(|s| s.as_i64()).unwrap_or(0);
-            let sha1 = client.get("sha1").and_then(|s| s.as_str()).unwrap_or("");
-            if !u.is_empty() {
-                entries.push(DownloadEntry {
-                    url: u.to_string(),
-                    path: format!("versions/{}/{}.jar", version, version),
-                    size,
-                    hash: sha1.to_string(),
-                    ..Default::default()
-                });
-            }
+        // Client jar. Modern JSONs use `downloads.client`; legacy JSONs
+        // (pre-1.??) carry the jar URL directly in the top-level `url`.
+        let client_entry = json
+            .get("downloads")
+            .and_then(|d| d.get("client"))
+            .map(|client| {
+                (
+                    client.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string(),
+                    client.get("size").and_then(|s| s.as_i64()).unwrap_or(0),
+                    client.get("sha1").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                )
+            })
+            .filter(|(u, _, _)| !u.is_empty())
+            .or_else(|| {
+                json.get("url").and_then(|u| u.as_str()).filter(|u| !u.is_empty()).map(|u| {
+                    (u.to_string(), 0, String::new())
+                })
+            });
+        if let Some((u, size, sha1)) = client_entry {
+            entries.push(DownloadEntry {
+                url: u,
+                path: format!("versions/{}/{}.jar", version, version),
+                size,
+                hash: sha1,
+                ..Default::default()
+            });
         }
 
         // Libraries (also extracts natives for already-present jars).
@@ -1480,7 +1526,10 @@ impl VLauncher {
                 ui.add_space(6.0);
 
                 if ui
-                    .add(egui::Button::new("Download").min_size(egui::vec2(width, 30.0)))
+                    .add_enabled(
+                        !self.downloader_busy && !self.download_active,
+                        egui::Button::new("Download").min_size(egui::vec2(width, 30.0)),
+                    )
                     .clicked()
                 {
                     self.start_download();
@@ -1817,7 +1866,7 @@ fn run_cli_launch(args: &[String], version_pos: usize) -> eframe::Result {
     // --ram <MB>
     if let Some(pos) = args.iter().position(|a| a == "--ram") {
         match args.get(pos + 1) {
-            Some(v) => app.ram_amount = v.clone(),
+            Some(v) => app.ram_amount = v.trim().to_string(),
             None => {
                 eprintln!("--ram requires a value (amount of RAM in MB).");
                 std::process::exit(1);
@@ -1828,7 +1877,7 @@ fn run_cli_launch(args: &[String], version_pos: usize) -> eframe::Result {
     // --username <name>
     if let Some(pos) = args.iter().position(|a| a == "--username") {
         match args.get(pos + 1) {
-            Some(v) => app.player_name = v.clone(),
+            Some(v) => app.player_name = v.trim().to_string(),
             None => {
                 eprintln!("--username requires a value.");
                 std::process::exit(1);
@@ -1920,6 +1969,14 @@ fn main() -> eframe::Result {
     // Any --version option launches the game headlessly.
     if let Some(pos) = args.iter().position(|a| a == "--version") {
         return run_cli_launch(&args, pos);
+    }
+
+    // Any remaining option-looking argument is a typo: fail loudly instead
+    // of silently opening the GUI (values for the options above do not
+    // start with '-', and they were handled by earlier branches).
+    if args.iter().any(|a| a.starts_with('-')) {
+        eprintln!("Unknown option. Run with --help for usage.");
+        std::process::exit(2);
     }
 
     let native_options = eframe::NativeOptions {
