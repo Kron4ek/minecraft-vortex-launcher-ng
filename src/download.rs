@@ -21,6 +21,15 @@ pub struct DownloadProgress {
 
 pub type ProgressArc = Arc<Mutex<DownloadProgress>>;
 
+/// HTTP client with a bounded timeout, so a stalled connection cannot hang
+/// a download worker (or a GUI thread calling `http_get`) forever.
+fn client() -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap_or_else(|_| reqwest::blocking::Client::new())
+}
+
 /// Returns true if the file already exists and matches the expected size and
 /// (when known) SHA1 digest. Used to skip files that are already present and
 /// intact; a size or hash mismatch means it must be fetched again.
@@ -87,7 +96,7 @@ fn copy_file(src: &Path, dest: &Path, executable: bool) -> Result<(), String> {
         fs::copy(src, dest)
             .map_err(|e| format!("copy from {} failed: {}", src.display(), e))?;
     }
-    if executable {
+    if executable && !src.is_dir() {
         set_executable(dest);
     }
     Ok(())
@@ -176,6 +185,16 @@ fn download_one(
         return Err("failed to write the file".to_string());
     }
 
+    // Size must match when known (the LZMA branch checks the decompressed
+    // size already; this covers plain downloads whose hash is unknown).
+    if entry.size > 0 && utils::file_size(dest) != entry.size {
+        return Err(format!(
+            "size mismatch: got {} expected {}",
+            utils::file_size(dest),
+            entry.size
+        ));
+    }
+
     // Verify integrity against the expected SHA1 (when the source provides one).
     if !entry.hash.is_empty() && utils::sha1_hex(dest) != entry.hash {
         return Err("SHA1 mismatch".to_string());
@@ -212,7 +231,7 @@ fn download_one_with_retries(
 /// Synchronously download a list of entries (used for "download missing libs"
 /// on game start). No progress UI; failures are printed to stderr.
 pub fn download_entries_sync(entries: &[DownloadEntry]) {
-    let client = reqwest::blocking::Client::new();
+    let client = client();
     for entry in entries {
         // force=false: only fetch libraries that are actually missing.
         if let Err(reason) = download_one_with_retries(&client, entry, false) {
@@ -234,7 +253,7 @@ pub fn download_entries(
     threads: usize,
     progress: ProgressArc,
 ) {
-    let client = reqwest::blocking::Client::new();
+    let client = client();
 
     // Split link-type entries (local copies) out of the network phase.
     let (network_entries, copy_entries): (Vec<DownloadEntry>, Vec<DownloadEntry>) =
@@ -274,7 +293,7 @@ pub fn download_entries(
     }
 
     let pending_count = pending.len();
-    let threads = threads.clamp(1, 64).max(1);
+    let threads = threads.clamp(1, 64);
     let idx = Arc::new(Mutex::new(0usize));
     let failed = Arc::new(Mutex::new(0u32));
 
@@ -343,7 +362,7 @@ pub fn download_entries(
 
 /// Fetch the raw body of a URL, returning None on failure.
 pub fn http_get(url: &str) -> Option<String> {
-    let client = reqwest::blocking::Client::new();
+    let client = client();
     let res = client.get(url).send().ok()?;
     if !res.status().is_success() {
         return None;
@@ -353,7 +372,7 @@ pub fn http_get(url: &str) -> Option<String> {
 
 /// Download a URL to a local path. Returns true on success.
 pub fn http_download_to(url: &str, path: &str) -> bool {
-    let client = reqwest::blocking::Client::new();
+    let client = client();
     let mut res = match client.get(url).send() {
         Ok(r) => r,
         Err(_) => return false,
@@ -394,6 +413,36 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn test_download_one_rejects_size_mismatch_without_hash() {
+        // Serve a 2-byte body from a local HTTP server; the entry claims a
+        // size of 5 and no hash, so the size check must catch the truncation.
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+            );
+        });
+        let dest = std::env::temp_dir().join("vlauncher_size_mismatch_test.bin");
+        let _ = fs::remove_file(&dest);
+        let entry = DownloadEntry {
+            url: format!("http://127.0.0.1:{port}/file.bin"),
+            path: dest.to_string_lossy().to_string(),
+            size: 5,
+            ..Default::default()
+        };
+        let result = download_one(&client(), &entry, true);
+        server.join().unwrap();
+        assert!(result.is_err(), "expected size mismatch error, got {result:?}");
+        let _ = fs::remove_file(&dest);
     }
 
     #[test]
