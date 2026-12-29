@@ -160,6 +160,19 @@ fn iso_to_epoch_ms(s: &str) -> Option<i64> {
     let y: i64 = di.next()?.parse().ok()?;
     let m: i64 = di.next()?.parse().ok()?;
     let d: i64 = di.next()?.parse().ok()?;
+    // An offset such as `+05:00` may be appended to the seconds (or to the
+    // fractional part); it is not part of the time value. Strip it first so
+    // the fractional-second split below sees only digits.
+    let (time, offset_min) = match time.split_once(['+', '-']) {
+        Some((head, off)) => {
+            let sign: i64 = if time.contains('+') { 1 } else { -1 };
+            let mut oi = off.split(':');
+            let oh: i64 = oi.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let om: i64 = oi.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            (head, sign * (oh.abs() * 60 + om.abs()))
+        }
+        None => (time, 0),
+    };
     let (time, frac) = match time.split_once('.') {
         Some((a, b)) => (a, b),
         None => (time, ""),
@@ -179,7 +192,7 @@ fn iso_to_epoch_ms(s: &str) -> Option<i64> {
     }
     let ms: i64 = fs.parse().unwrap_or(0);
     let days = days_from_civil(y, m, d);
-    Some((days * 86_400 + h * 3_600 + mi * 60 + sec) * 1_000 + ms)
+    Some(((days * 86_400 + h * 3_600 + mi * 60 + sec - offset_min * 60) * 1_000) + ms)
 }
 
 /// SHA1 hex of a string (used for the XSTS cache key, like prismarine's
@@ -473,6 +486,9 @@ impl AuthManager {
     fn poll_device_code(&self, dc: &DeviceCode, cancel: &AtomicBool) -> PollOutcome {
         let deadline = now_ms() + dc.expires_in.saturating_mul(1_000) - 100;
         let url = format!("{}?client_id={}", LIVE_TOKEN_URL, MSA_CLIENT_ID);
+        // Per OAuth device flow, `slow_down` means the client is polling too
+        // fast: back off by 5s from the advertised interval.
+        let mut interval = dc.interval.max(1);
 
         loop {
             if cancel.load(Ordering::SeqCst) {
@@ -488,7 +504,7 @@ impl AuthManager {
                 if cancel.load(Ordering::SeqCst) {
                     return PollOutcome::Cancelled;
                 }
-                if now_ms() - start >= (dc.interval as i64) * 1_000 {
+                if now_ms() - start >= (interval as i64) * 1_000 {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(250));
@@ -515,7 +531,10 @@ impl AuthManager {
                     if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
                         match err {
                             "authorization_pending" => continue,
-                            "slow_down" => continue,
+                            "slow_down" => {
+                                interval += 5;
+                                continue;
+                            }
                             other => {
                                 let desc = v
                                     .get("error_description")
@@ -725,10 +744,14 @@ impl AuthManager {
             .get("DisplayClaims")
             .and_then(|d| d.get("xui"))
             .and_then(|x| x.get(0));
+        let xsts_token = ret.get("Token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if xsts_token.is_empty() {
+            return Err("Xbox Live XSTS token missing from response".to_string());
+        }
         let data = XstsData {
             user_hash: xui.and_then(|x| x.get("uhs")).and_then(|v| v.as_str()).unwrap_or("").to_string(),
             user_xuid: xui.and_then(|x| x.get("xid")).and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            xsts_token: ret.get("Token").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            xsts_token,
         };
 
         self.cache[Self::xsts_cache_key(relying_party)] = json!({
@@ -1003,6 +1026,10 @@ mod tests {
         assert_eq!(iso_to_epoch_ms("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(iso_to_epoch_ms("2024-06-01T12:00:00.123Z"), Some(1717243200123));
         assert_eq!(iso_to_epoch_ms("garbage"), None);
+        // Numeric offsets are applied (local time minus offset = UTC).
+        assert_eq!(iso_to_epoch_ms("2026-01-02T05:04:05+02:00"), Some(1767323045000));
+        assert_eq!(iso_to_epoch_ms("2026-01-01T22:04:05-05:00"), Some(1767323045000));
+        assert_eq!(iso_to_epoch_ms("2026-01-02T03:04:05.500+00:00"), Some(1767323045500));
     }
 
     #[test]
