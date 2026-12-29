@@ -53,7 +53,11 @@ impl ProfilesStore {
             });
         }
         let selected = config.get_string("Selected", "");
-        let selected = if selected.is_empty() {
+        // Drop a stale selection whose profile no longer exists, so it is
+        // not written back by the next save().
+        let selected = if selected.is_empty()
+            || !profiles.iter().any(|p| p.name == selected)
+        {
             None
         } else {
             Some(selected)
@@ -87,6 +91,16 @@ impl ProfilesStore {
 
     /// Append a profile and persist the list. Fails on a duplicate name.
     pub fn add(&mut self, name: String, path: PathBuf) -> Result<(), String> {
+        if name.trim().is_empty() {
+            return Err("Profile name must not be empty.".to_string());
+        }
+        if path.as_os_str().is_empty() {
+            return Err("Profile path must not be empty.".to_string());
+        }
+        // "Default" is the built-in profile, never a stored one.
+        if name == "Default" {
+            return Err("\"Default\" is reserved for the built-in profile.".to_string());
+        }
         if self.profiles.iter().any(|p| p.name == name) {
             return Err(format!("A profile named \"{}\" already exists.", name));
         }
@@ -164,6 +178,20 @@ mod tests {
         assert_eq!(after.selected_profile(), None);
         assert_eq!(after.selected_dir(&dir), dir);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_add_rejects_empty_and_reserved() {
+        let dir = std::env::temp_dir().join("vlauncher_profiles_test_valid");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut store = ProfilesStore::load(&dir);
+        assert!(store.add("".to_string(), PathBuf::from("/tmp/a")).is_err());
+        assert!(store.add("  ".to_string(), PathBuf::from("/tmp/a")).is_err());
+        assert!(store.add("Ok".to_string(), PathBuf::new()).is_err());
+        assert!(store.add("Default".to_string(), PathBuf::from("/tmp/a")).is_err());
+        assert!(store.profiles.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
