@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub const LAUNCHER_VERSION: &str = "1.2";
+pub const LAUNCHER_VERSION: &str = "1.2.1";
 pub const LAUNCHER_DEVELOPER: &str = "Kron4ek";
 
 const VERSION_MANIFEST_URL: &str =
