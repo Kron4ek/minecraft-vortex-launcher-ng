@@ -371,8 +371,9 @@ impl VLauncher {
         // Java selection, in priority order:
         //  1. "Use custom Java" -> the configured path always wins;
         //  2. the Java runtime named by the version JSON
-        //     (`javaVersion.component`), when it has been downloaded to
-        //     `runtime/<component>/`;
+        //     (`javaVersion.component`, falling back to `jre-legacy` when
+        //     neither the version nor its `inheritsFrom` ancestors name one),
+        //     when it has been downloaded to `runtime/<component>/`;
         //  3. the system Java: `javaw.exe` through PATH on Windows, `java`
         //     elsewhere.
         let java_binary = if self.use_custom_java && !self.java_path.is_empty() {
@@ -774,6 +775,26 @@ impl VLauncher {
             });
         }
 
+        // Server jar: `downloads.server` in the version JSON, stored next to
+        // the client jar (the official launcher's layout). Very old JSONs
+        // without a `downloads` object simply have no server entry.
+        if let Some(server) = json.get("downloads").and_then(|d| d.get("server")) {
+            let u = server.get("url").and_then(|u| u.as_str()).unwrap_or("");
+            if !u.is_empty() {
+                entries.push(DownloadEntry {
+                    url: u.to_string(),
+                    path: format!("versions/{}/server.jar", version),
+                    size: server.get("size").and_then(|s| s.as_i64()).unwrap_or(0),
+                    hash: server
+                        .get("sha1")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    ..Default::default()
+                });
+            }
+        }
+
         // Libraries (also extracts natives for already-present jars).
         let (_, lib_entries) = mc::process_libraries(&json, &self.working_dir, version, true);
         entries.extend(lib_entries);
@@ -782,19 +803,14 @@ impl VLauncher {
         // `javaVersion.component` names a runtime from Mojang's runtime
         // index; its files are downloaded together with the game files and
         // obey the same "Redownload all files" / SHA1 policies (see
-        // src/runtime.rs and src/download.rs).
+        // src/runtime.rs and src/download.rs). Versions whose JSON (or any
+        // of its `inheritsFrom` ancestors) names no runtime fall back to
+        // `jre-legacy`.
         let mut runtime_warning = None;
-        if let Some(component) = json
-            .get("javaVersion")
-            .and_then(|jv| jv.get("component"))
-            .and_then(|c| c.as_str())
-        {
-            if !component.is_empty() {
-                match runtime::build_runtime_download_entries(component) {
-                    Ok(runtime_entries) => entries.extend(runtime_entries),
-                    Err(e) => runtime_warning = Some(e),
-                }
-            }
+        let component = runtime::runtime_component_for(&json);
+        match runtime::build_runtime_download_entries(&component) {
+            Ok(runtime_entries) => entries.extend(runtime_entries),
+            Err(e) => runtime_warning = Some(e),
         }
 
         (entries, runtime_warning)

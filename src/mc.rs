@@ -322,22 +322,16 @@ fn merge_version_json(parent: &Value, child: &Value) -> Value {
 ///
 /// The version JSON's `javaVersion.component` names the runtime this version
 /// needs; when it has been downloaded it lives in `runtime/<component>/`.
-/// On Windows `javaw.exe` is preferred (so no console window is shown),
-/// falling back to `java.exe`; elsewhere the binary is `bin/java`.
+/// Versions whose (merged) JSON names no runtime fall back to `jre-legacy`
+/// (see `runtime::runtime_component_for`). On Windows `javaw.exe` is
+/// preferred (so no console window is shown), falling back to `java.exe`;
+/// elsewhere the binary is `bin/java`.
 ///
-/// Returns `None` when the version has no `javaVersion.component`, the
-/// runtime has not been downloaded, or its Java binary is missing — the
-/// caller then falls back to the system Java.
+/// Returns `None` when the runtime has not been downloaded or its Java
+/// binary is missing — the caller then falls back to the system Java.
 pub fn runtime_java_binary(working_dir: &Path, version: &str) -> Option<String> {
     let json = load_effective_version_json(working_dir, version)?;
-    let component = json
-        .get("javaVersion")
-        .and_then(|jv| jv.get("component"))
-        .and_then(|c| c.as_str())
-        .unwrap_or("");
-    if component.is_empty() {
-        return None;
-    }
+    let component = crate::runtime::runtime_component_for(&json);
 
     let bin_dir = working_dir.join("runtime").join(component).join("bin");
 
@@ -1181,9 +1175,59 @@ mod tests {
         // Runtime not downloaded yet -> None (the system Java is used).
         assert!(runtime_java_binary(&dir, "needver").is_none());
 
-        // A version without javaVersion -> None as well.
+        // A version without javaVersion falls back to jre-legacy: None while
+        // that runtime has not been downloaded, its Java binary once it has.
         write_version(&dir, "plain", &json!({"id": "plain"}));
         assert!(runtime_java_binary(&dir, "plain").is_none());
+        let legacy_bin = dir.join("runtime").join("jre-legacy").join("bin");
+        fs::create_dir_all(&legacy_bin).unwrap();
+        if cfg!(windows) {
+            fs::write(legacy_bin.join("java.exe"), b"fake").unwrap();
+            assert_eq!(
+                runtime_java_binary(&dir, "plain").unwrap(),
+                legacy_bin.join("java.exe").to_string_lossy().to_string()
+            );
+        } else {
+            fs::write(legacy_bin.join("java"), b"fake").unwrap();
+            assert_eq!(
+                runtime_java_binary(&dir, "plain").unwrap(),
+                legacy_bin.join("java").to_string_lossy().to_string()
+            );
+        }
+
+        // A mod-loader-style version inherits the parent's runtime through
+        // `inheritsFrom`; only when the whole chain names no runtime does
+        // the jre-legacy fallback apply.
+        write_version(
+            &dir,
+            "parent",
+            &json!({
+                "id": "parent",
+                "javaVersion": {"component": "java-runtime-gamma"}
+            }),
+        );
+        write_version(
+            &dir,
+            "child",
+            &json!({"id": "child", "inheritsFrom": "parent"}),
+        );
+        let gamma_bin = dir.join("runtime").join("java-runtime-gamma").join("bin");
+        fs::create_dir_all(&gamma_bin).unwrap();
+        if cfg!(windows) {
+            fs::write(gamma_bin.join("javaw.exe"), b"fake").unwrap();
+        } else {
+            fs::write(gamma_bin.join("java"), b"fake").unwrap();
+        }
+        assert_eq!(
+            runtime_java_binary(&dir, "child").unwrap(),
+            if cfg!(windows) {
+                gamma_bin.join("javaw.exe")
+            } else {
+                gamma_bin.join("java")
+            }
+            .to_string_lossy()
+            .to_string()
+        );
 
         // Runtime downloaded -> its Java binary is returned.
         let bin = dir.join("runtime").join("java-runtime-epsilon").join("bin");

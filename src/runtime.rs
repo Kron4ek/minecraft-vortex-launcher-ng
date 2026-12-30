@@ -23,6 +23,28 @@ use crate::utils;
 pub const JAVA_RUNTIME_INDEX_URL: &str =
     "https://piston-meta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
 
+/// The runtime used when a version's JSON does not name one.
+///
+/// Very old versions (and mod-loader JSONs whose `inheritsFrom` ancestors
+/// also omit it) have no `javaVersion.component`; Mojang's own launcher
+/// runs them on the legacy Java 8 runtime.
+pub const LEGACY_RUNTIME_COMPONENT: &str = "jre-legacy";
+
+/// Resolve the Java runtime component a version needs from its version JSON.
+///
+/// The JSON must already be the fully `inheritsFrom`-merged one (see
+/// `mc::load_effective_version_json`), so a mod-loader version whose parent
+/// names a runtime inherits it; only when no JSON in the inheritance chain
+/// specifies `javaVersion.component` does this fall back to `jre-legacy`.
+pub fn runtime_component_for(json: &Value) -> String {
+    json.get("javaVersion")
+        .and_then(|jv| jv.get("component"))
+        .and_then(|c| c.as_str())
+        .filter(|c| !c.is_empty())
+        .unwrap_or(LEGACY_RUNTIME_COMPONENT)
+        .to_string()
+}
+
 /// The `all.json` platform key for the machine we are running on.
 ///
 /// Mojang keys runtimes by OS AND architecture: `linux`, `linux-i386`,
@@ -263,6 +285,26 @@ mod tests {
             .ok()?;
         let text = fs::read_to_string(format!("{}/manifest.json", home)).ok()?;
         serde_json::from_str(&text).ok()
+    }
+
+    #[test]
+    fn test_runtime_component_for() {
+        use serde_json::json;
+        // A JSON naming a runtime uses it as-is.
+        assert_eq!(
+            runtime_component_for(&json!({"javaVersion": {"component": "java-runtime-epsilon"}})),
+            "java-runtime-epsilon"
+        );
+        // Missing, empty, or malformed javaVersion -> jre-legacy fallback.
+        assert_eq!(runtime_component_for(&json!({})), "jre-legacy");
+        assert_eq!(
+            runtime_component_for(&json!({"javaVersion": {"component": ""}})),
+            "jre-legacy"
+        );
+        assert_eq!(
+            runtime_component_for(&json!({"javaVersion": {"component": 42}})),
+            "jre-legacy"
+        );
     }
 
     #[test]
