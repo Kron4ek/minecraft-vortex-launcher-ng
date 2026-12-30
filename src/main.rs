@@ -1,4 +1,11 @@
 // Vortex Minecraft Launcher NG
+
+// On Windows, build as a GUI-subsystem executable: launching it from
+// Explorer then does not allocate a console window behind the GUI. When
+// run from an existing console (cmd/PowerShell/terminal), the process
+// inherits that console, so CLI mode keeps printing to it as before.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod auth;
 mod config;
 mod download;
