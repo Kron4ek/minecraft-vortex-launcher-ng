@@ -59,6 +59,8 @@ Note that different Minecraft versions require different minimum Java versions. 
 * Java 21 for Minecraft 1.20.5 - 1.21.11
 * Java 25 for Minecraft 26.1 or newer
 
+The launcher handles this automatically, so you only need to keep this in mind if you are going to use a custom Java runtime.
+
 ## Screenshots
 
 <img width="382" height="383" alt="screenshot1" src="https://github.com/user-attachments/assets/0f17c978-1b41-4404-8777-cae36f5fb47c" />
